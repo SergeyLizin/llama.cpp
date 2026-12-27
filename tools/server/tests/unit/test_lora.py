@@ -167,6 +167,75 @@ def test_lora_prompt_cache():
     assert res["content"] == expected_one
 
 
+def test_lora_alias():
+    global server
+    server.n_slots = 1
+    server.lora_files = server.lora_files * 2
+    server.lora_aliases = ["moe:off=0:0", "moe:half=1:0.5", "moe:on=0"]
+    server.start()
+
+    def complete(path: str = "/completion", **kwargs) -> str:
+        res = server.make_request("POST", path, data={
+            "prompt": "Look in thy glass",
+            "temperature": 0.0,
+            "seed": 42,
+            "n_predict": 16,
+            "max_tokens": 16,
+            **kwargs,
+        })
+        assert res.status_code == 200
+        if path == "/completion":
+            return res.body["content"]
+        choice = res.body["choices"][0]
+        return choice["message"]["content"] if "message" in choice else choice["text"]
+
+    lora_off  = [{"id": 0, "scale": 0.0}]
+    lora_half = [{"id": 1, "scale": 0.5}]
+    lora_on   = [{"id": 0, "scale": 1.0}]
+    chat      = {"path": "/v1/chat/completions", "messages": [{"role": "user", "content": "Look in thy glass"}]}
+    oai       = {"path": "/v1/completions"}
+
+    for kwargs in [{}, chat, oai]:
+        expected_off, expected_half, expected_on = [complete(lora=lora, **kwargs) for lora in (lora_off, lora_half, lora_on)]
+        assert len({expected_off, expected_half, expected_on}) == 3
+        assert complete(model="moe:off",  **kwargs) == expected_off
+        assert complete(model="moe:half", **kwargs) == expected_half
+        assert complete(model="moe:on",   **kwargs) == expected_on
+        # an explicit "lora" field has priority
+        assert complete(model="moe:off", lora=lora_on, **kwargs) == expected_on
+
+    # another name uses the global scales
+    res = server.make_request("POST", "/lora-adapters", data=lora_half)
+    assert res.status_code == 200
+    assert complete(model="other") == complete(lora=lora_half)
+    assert complete() == complete(lora=lora_half)
+
+    res = server.make_request("GET", "/v1/models")
+    assert res.status_code == 200
+    assert [model["id"] for model in res.body["data"]] == [server.model_alias, "moe:half", "moe:off", "moe:on"]
+
+
+@pytest.mark.parametrize("lora_aliases", [
+    ["name"],
+    ["name="],
+    ["=0"],
+    ["name=0.5"],
+    ["name=0:x"],
+    ["name=0:nan"],
+    ["name=0,0"],
+    ["name=0,"],
+    ["name=1"],             # there is only one adapter
+    ["name=-1"],
+    ["name=0", "name=0:0"],
+    ["stories15m-moe=0"],   # already the name of the model
+])
+def test_lora_alias_invalid(lora_aliases: list[str]):
+    global server
+    server.lora_aliases = lora_aliases
+    with pytest.raises(RuntimeError, match="Server process died"):
+        server.start()
+
+
 @pytest.mark.skipif(not is_slow_test_allowed(), reason="skipping slow test")
 def test_with_big_model():
     server = ServerProcess()

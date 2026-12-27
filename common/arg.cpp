@@ -4060,6 +4060,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--lora-alias"}, "NAME=ID[:SCALE],...",
+        "use these LoRA adapters for the requests with this model name, the other adapters get scale 0 (default scale: 1.0)\n"
+        "note: ID is the position of the adapter in the command line, starting from 0; can be specified multiple times",
+        [](common_params & params, const std::string & value) {
+            const size_t pos = value.rfind('=');
+            std::map<int, float> scales;
+            bool ok = pos != std::string::npos && pos > 0 && pos + 1 < value.size();
+            for (const auto & item : string_split<std::string>(ok ? value.substr(pos + 1) : "", ',')) {
+                int   id    = -1;
+                float scale = 1.0f;
+                char  extra = 0;
+                const bool has_scale = item.find(':') != std::string::npos;
+                ok = ok && (has_scale
+                    ? sscanf(item.c_str(), "%d:%f%c", &id, &scale, &extra) == 2
+                    : sscanf(item.c_str(), "%d%c", &id, &extra) == 1);
+                ok = ok && std::isfinite(scale) && scales.emplace(id, scale).second;
+            }
+            if (!ok) {
+                throw std::invalid_argument("lora-alias format: NAME=ID[:SCALE],... (each ID once)");
+            }
+            if (!params.lora_aliases.emplace(value.substr(0, pos), scales).second) {
+                throw std::invalid_argument("lora-alias: name is used twice: " + value.substr(0, pos));
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--sleep-idle-seconds"}, "SECONDS",
         string_format("number of seconds of idleness after which the server will sleep (default: %d; -1 = disabled)", params.sleep_idle_seconds),
         [](common_params & params, int value) {

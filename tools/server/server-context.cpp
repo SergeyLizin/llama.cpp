@@ -6111,8 +6111,16 @@ static json get_res_model_info(const server_context_meta & meta) {
     };
 }
 
-static json get_res_models(const server_context_meta & meta) {
+static json get_res_models(const server_context_meta & meta, const common_params & params) {
     // note: do NOT use ctx_server here, otherwise it's not possible to use this during sleep
+
+    json data = json::array({ get_res_model_info(meta) });
+    for (const auto & [name, _] : params.lora_aliases) {
+        json info = data[0];
+        info["id"]      = name;
+        info["aliases"] = json::array();
+        data.push_back(info);
+    }
 
     return json{
         {"models", json::array({
@@ -6138,9 +6146,7 @@ static json get_res_models(const server_context_meta & meta) {
             }
         })},
         {"object", "list"},
-        {"data", json::array({
-            get_res_model_info(meta),
-        })}
+        {"data", data}
     };
 }
 
@@ -6912,7 +6918,7 @@ void server_routes::init_routes() {
             std::unique_lock<std::mutex> lock(mutex_cache);
             res->ok(cached_models);
         } else {
-            res->ok(get_res_models(*meta));
+            res->ok(get_res_models(*meta, params));
         }
         return res;
     };
@@ -7829,7 +7835,7 @@ void server_routes::update_cached_responses(bool is_sleeping) {
     std::unique_lock<std::mutex> lock(mutex_cache);
 
     if (is_sleeping) {
-        cached_models  = get_res_models(*meta);
+        cached_models  = get_res_models(*meta, params);
         cached_props   = get_res_props(*meta, params, true);
         cached_metrics = ctx_server.get_metrics();
 

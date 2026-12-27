@@ -179,6 +179,19 @@ static bool server_prepare_params(common_params & params, server_role_type role_
         params.model_alias.insert(model_name);
     }
 
+    for (const auto & [name, scales] : params.lora_aliases) {
+        if (params.model_alias.count(name)) {
+            SRV_ERR("--lora-alias '%s' is already a name of the model\n", name.c_str());
+            return false;
+        }
+        for (const auto & [id, scale] : scales) {
+            if (id < 0 || id >= (int) params.lora_adapters.size()) {
+                SRV_ERR("--lora-alias '%s' uses LoRA adapter %d, but only %zu are loaded\n", name.c_str(), id, params.lora_adapters.size());
+                return false;
+            }
+        }
+    }
+
     // check early, so a missing llama-connect fails-fast
     if (params.server_connect) {
         const std::string reason = server_connect::unavailable_reason(params);

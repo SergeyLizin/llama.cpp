@@ -259,6 +259,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--chat-input-special, --no-chat-input-special` | experimental: whether to parse special tokens from user input messages in chat completions, does not affect the raw /completions endpoint (default: enabled)<br/>note: this is not a security feature, do not rely on it to prevent prompt injection<br/>(env: LLAMA_ARG_CHAT_INPUT_SPECIAL) |
 | `-sps, --slot-prompt-similarity SIMILARITY` | how much the prompt of a request must match the prompt of a slot in order to use that slot (default: 0.10, 0.0 = disabled) |
 | `--lora-init-without-apply` | load LoRA adapters without applying them (apply later via POST /lora-adapters) (default: disabled) |
+| `--lora-alias NAME=ID[:SCALE],...` | use these LoRA adapters for the requests with this model name, the other adapters get scale 0 (default scale: 1.0)<br/>note: ID is the position of the adapter in the command line, starting from 0; can be specified multiple times |
 | `--sleep-idle-seconds SECONDS` | number of seconds of idleness after which the server will sleep (default: -1; -1 = disabled) |
 | `--log-prompts-dir PATH` | Log prompts to directory (auto-created if not present; only used for debugging, default: disabled) |
 | `--spec-draft-hf, -hfd, -hfrd, --hf-repo-draft <user>/<model>[:quant]` | Same as --hf-repo, but for the draft model (default: unused)<br/>(env: LLAMA_ARG_SPEC_DRAFT_HF_REPO) |
@@ -665,7 +666,7 @@ These words will not be included in the completion, so make sure to add them to 
 
 `response_fields`: A list of response fields, for example: `"response_fields": ["content", "generation_settings/n_predict"]`. If the specified field is missing, it will simply be omitted from the response without triggering an error. Note that fields with a slash will be unnested; for example, `generation_settings/n_predict` will move the field `n_predict` from the `generation_settings` object to the root of the response and give it a new name.
 
-`lora`: A list of LoRA adapters to be applied to this specific request. Each object in the list must contain `id` and `scale` fields. For example: `[{"id": 0, "scale": 0.5}, {"id": 1, "scale": 1.1}]`. If a LoRA adapter is not specified in the list, its scale will default to `0.0`. Please note that requests with different LoRA configurations will not be batched together, which may result in performance degradation.
+`lora`: A list of LoRA adapters to be applied to this specific request. Each object in the list must contain `id` and `scale` fields. For example: `[{"id": 0, "scale": 0.5}, {"id": 1, "scale": 1.1}]`. If a LoRA adapter is not specified in the list, its scale will default to `0.0`. Please note that requests with different LoRA configurations will not be batched together, which may result in performance degradation. If the field is not set, `model` can select the adapters, see [LoRA adapters by model name](#lora-adapters-by-model-name).
 
 **Response format**
 
@@ -1417,6 +1418,16 @@ If an adapter is disabled, the scale will be set to 0.
     }
 ]
 ```
+
+#### LoRA adapters by model name
+
+`--lora-alias` gives a name to a set of adapters. A client can then select them with the `model` field, which is part of the OpenAI API, and only one copy of the base model is loaded:
+
+```shell
+llama-server -m base.gguf --alias base --lora rag.gguf,legal.gguf --lora-init-without-apply --lora-alias base:rag=0 --lora-alias base:legal=1:0.8
+```
+
+A request with `"model": "base:rag"` uses adapter 0 with scale 1.0. A request with another name uses the global scales. The `lora` field has priority over the name. The names are also listed in `/v1/models`. In router mode, `model` selects the model instance and these names are not used for routing.
 
 ### POST `/lora-adapters`: Set list of LoRA adapters
 

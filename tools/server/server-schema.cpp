@@ -518,6 +518,14 @@ task_params eval_llama_cmpl_schema(
         f->eval(ctx, data);
     }
 
+    // the model name can select the lora adapters, an explicit "lora" field has priority
+    if (!params_base.lora_aliases.empty() && !data.contains("lora")) {
+        const auto it = params_base.lora_aliases.find(json_value(data, "model", std::string()));
+        if (it != params_base.lora_aliases.end()) {
+            params.lora = it->second;
+        }
+    }
+
     // debugging
     {
         auto budget = params.sampling.reasoning_budget_tokens;
