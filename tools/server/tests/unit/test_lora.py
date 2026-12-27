@@ -167,6 +167,41 @@ def test_lora_prompt_cache():
     assert res["content"] == expected_one
 
 
+def test_lora_slots_take_turns():
+    global server
+    server.n_slots = 2
+    server.server_slots = True
+    server.start()
+
+    def complete(id_slot: int, scale: float, n_predict: int) -> dict:
+        res = server.make_request("POST", "/completion", data={
+            "prompt": "Look in thy glass",
+            "id_slot": id_slot,
+            "lora": [{"id": 0, "scale": scale}],
+            "temperature": 0.0,
+            "seed": 42,
+            "ignore_eos": True,
+            "n_predict": n_predict,
+        })
+        assert res.status_code == 200
+        return res.body
+
+    expected_long  = complete(0, 1.0, 200)["content"]
+    expected_short = complete(1, 0.0, 8)["content"]
+
+    # the slots cannot be batched together, so the short request must get a turn while the long one runs
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        future_long = executor.submit(complete, 0, 1.0, 200)
+        while not any(slot["is_processing"] for slot in server.make_request("GET", "/slots").body):
+            time.sleep(0.01)
+        res_short = complete(1, 0.0, 8)
+        assert not future_long.done()
+        res_long = future_long.result()
+
+    assert res_short["content"] == expected_short
+    assert res_long["content"] == expected_long
+
+
 @pytest.mark.skipif(not is_slow_test_allowed(), reason="skipping slow test")
 def test_with_big_model():
     server = ServerProcess()

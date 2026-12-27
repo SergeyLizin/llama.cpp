@@ -491,6 +491,9 @@ struct server_slot {
     std::vector<common_adapter_lora_info> lora;
     int32_t alora_invocation_start = -1;
 
+    // counts the iterations in which the slot could not be batched with the other slots
+    int32_t n_batch_wait = 0;
+
     // sampling
     json json_schema;
 
@@ -567,6 +570,8 @@ struct server_slot {
 
         // clear alora start
         alora_invocation_start = -1;
+
+        n_batch_wait = 0;
 
         // clear multimodal state
         mbatch = {};
@@ -4192,12 +4197,34 @@ private:
         // track if given slot can be batched with slots already in the batch
         auto & slot_batched = batch.slot_batched;
 
+        // the first slot in the batch decides which slots can join it, so a slot that waited too long goes first
+        server_slot * slot_next = pop_waiting_slot();
+
+        std::vector<server_slot *> slots_ordered;
+        if (slot_next) {
+            slots_ordered.push_back(slot_next);
+        }
+        iterate(slots, [&](server_slot & slot) {
+            if (&slot != slot_next) {
+                slots_ordered.push_back(&slot);
+            }
+            // a slot that is not in this batch must not draft
+            if (spec) {
+                common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
+            }
+        });
+
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
         // determine which slots are generating and drafting
-        iterate(slots, [&](server_slot & slot) {
+        iterate(slots_ordered, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+                return;
+            }
+
+            // slot_next can have a pending prompt, it is added after the generating slots
+            if (slot_next && slot_next != &slot && !slot_next->can_batch_with(slot)) {
                 return;
             }
 
@@ -4215,8 +4242,6 @@ private:
             generating.push_back(&slot);
 
             if (spec) {
-                common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
-
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
@@ -4338,7 +4363,7 @@ private:
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
-            iterate(slots, [&](server_slot & slot) {
+            iterate(slots_ordered, [&](server_slot & slot) {
                 if (!add_ok || batch.size() >= n_batch) {
                     return; // batch is full, skip remaining slots
                 }
@@ -4967,6 +4992,55 @@ private:
                     slot_batched = &slot;
                 }
             });
+        }
+
+        update_batch_wait();
+    }
+
+    // iterations that a slot can wait for slots that it cannot be batched with, for example because of another lora config
+    static constexpr int32_t N_BATCH_WAIT_MAX = 16;
+
+    static bool can_wait_for_batch(const server_slot & slot) {
+        return !slot.audio_stream && (
+            slot.state == SLOT_STATE_GENERATING ||
+            slot.state == SLOT_STATE_STARTED    ||
+            slot.state == SLOT_STATE_PROCESSING_PROMPT) &&
+            slot.task->type != SERVER_TASK_TYPE_TTS &&
+            slot.task->type != SERVER_TASK_TYPE_REALTIME &&
+            slot.task->type != SERVER_TASK_TYPE_TRANSCRIBE_RT;
+    }
+
+    // returns the slot that waited the longest if it reached the limit, nullptr otherwise
+    server_slot * pop_waiting_slot() {
+        server_slot * res = nullptr;
+        for (auto & slot : slots) {
+            if (can_wait_for_batch(slot) && slot.n_batch_wait >= N_BATCH_WAIT_MAX && (!res || slot.n_batch_wait > res->n_batch_wait)) {
+                res = &slot;
+            }
+        }
+        if (res) {
+            res->n_batch_wait = 0;
+        }
+        return res;
+    }
+
+    void update_batch_wait() {
+        if (!batch.slot_batched || !batch.slot_batched->is_processing()) {
+            return;
+        }
+
+        // an iteration with prompt tokens can take much longer, so the next one goes to a waiting slot
+        const bool has_prompt = std::any_of(batch.tokens.begin(), batch.tokens.end(), [](const auto & t) { return t.is_prompt; });
+
+        for (auto & slot : slots) {
+            if (!can_wait_for_batch(slot)) {
+                continue;
+            }
+            if (batch.slot_batched == &slot || batch.slot_batched->can_batch_with(slot)) {
+                slot.n_batch_wait = 0;
+            } else {
+                slot.n_batch_wait += has_prompt ? N_BATCH_WAIT_MAX : 1;
+            }
         }
     }
 
