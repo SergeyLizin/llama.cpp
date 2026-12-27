@@ -103,9 +103,12 @@ static server_http_context::handler_t ex_wrapper(server_http_context::handler_t 
             json error_data = format_error_response(message, error);
             res->status = json_value(error_data, "code", 500);
             res->data = safe_json_to_str({{ "error", error_data }});
-            SRV_WRN("got exception: %s\n", res->data.c_str());
+            // the message can quote the request (JSON parse errors, tools, schemas): only the client gets it in full
+            SRV_WRN("got exception: code = %d, type = %s\n", res->status, json_value(error_data, "type", std::string("unknown")).c_str());
+            SRV_DBG("got exception: %s\n", res->data.c_str());
         } catch (const std::exception & e) {
-            SRV_ERR("got another exception: %s | while handling exception: %s\n", e.what(), message.c_str());
+            SRV_ERR("%s", "got another exception while handling an exception\n");
+            SRV_DBG("got another exception: %s | while handling exception: %s\n", e.what(), message.c_str());
             res->data = "Internal Server Error";
         }
         return res;
