@@ -9371,6 +9371,117 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         const int iv3 = iq3 / rv3;
         const int iv2 = iq2 / rv2;
 
+        if constexpr (split_kv) {
+            // transpose Q once instead of K for each KV tile: KQ[kv][q] = K[kv] * Q^T, softmax runs down the columns
+            float * QT = (float *)Q_q; // [DK][tile_rows]
+            for (int tq = 0; tq < tile_rows; tq++) {
+                const float * pq = (const float *) ((char *) q->data + (row_iq1(tq)*nbq1 + row_iq2(tq)*nbq2 + iq3*nbq3));
+                for (int64_t dk = 0; dk < DK; dk++) {
+                    QT[dk*tile_rows + tq] = pq[dk];
+                }
+            }
+
+            float Mtile[Q_TILE_SZ];
+            float Msub[Q_TILE_SZ];
+
+            for (int64_t ic = ic_start; ic < ic_end; ic += KV_TILE_SZ) {
+                const int kv_tile = (int)std::min((int64_t)KV_TILE_SZ, ic_end - ic);
+
+                // mask, transposed: mask32[tk][tq]
+                if (mask) {
+                    bool can_skip = true;
+                    for (int tq = 0; tq < tile_rows; tq++) {
+                        const ggml_fp16_t * mp_row   = mp_rows[tq];
+                        const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + row_iq1(tq))*bias->nb[2] + row_iq2(tq)*bias->nb[1]) : nullptr;
+                        const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + row_iq1(tq))*bias_idxs->nb[1]) : nullptr;
+                        for (int tk = 0; tk < kv_tile; tk++) {
+                            float m = GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
+                            if (bias_row) {
+                                GGML_ASSERT(bins[ic + tk] >= 0 && bins[ic + tk] < n_bins);
+                                m += bias_row[bins[ic + tk]];
+                            }
+                            m *= slope[tq];
+                            mask32[tk*tile_rows + tq] = m;
+                            can_skip = can_skip && m == -INFINITY;
+                        }
+                    }
+                    if (can_skip) {
+                        continue;
+                    }
+                }
+
+                // K rows of the tile in F32
+                for (int tk = 0; tk < kv_tile; tk++) {
+                    const char * k_data = (const char *)k->data + kv_row(ic + tk)*nbk1 + ik2*nbk2 + ik3*nbk3;
+                    if (k_type == GGML_TYPE_F16) {
+                        ggml_cpu_fp16_to_fp32((const ggml_fp16_t *)k_data, K_f32 + tk*DK, DK);
+                    } else {
+                        memcpy(K_f32 + tk*DK, k_data, DK*sizeof(float));
+                    }
+                }
+
+                const int n_kq = kv_tile*tile_rows;
+                memset(KQ, 0, n_kq*sizeof(float));
+                simd_gemm(KQ, K_f32, QT, kv_tile, DK, tile_rows);
+                ggml_vec_scale_f32(n_kq, KQ, scale);
+
+                if (logit_softcap != 0.0f) {
+                    ggml_vec_tanh_f32(n_kq, KQ, KQ);
+                    ggml_vec_scale_f32(n_kq, KQ, logit_softcap);
+                }
+
+                if (mask) {
+                    ggml_vec_add_f32(n_kq, KQ, KQ, mask32);
+                }
+
+                // online softmax along the KV axis of each column
+                for (int tq = 0; tq < tile_rows; tq++) {
+                    Mtile[tq] = -INFINITY;
+                }
+                for (int tk = 0; tk < kv_tile; tk++) {
+                    const float * kq = KQ + tk*tile_rows;
+                    for (int tq = 0; tq < tile_rows; tq++) {
+                        Mtile[tq] = kq[tq] > Mtile[tq] ? kq[tq] : Mtile[tq];
+                    }
+                }
+                for (int tq = 0; tq < tile_rows; tq++) {
+                    const float Mold = M[tq];
+                    const float Mnew = fmaxf(Mold, Mtile[tq]);
+                    if (Mnew > Mold) {
+                        const float ms = expf(Mold - Mnew);
+                        ggml_vec_scale_f32(DV, VKQ32 + tq*DV, ms);
+                        S[tq] *= ms;
+                    }
+                    M[tq] = Mnew;
+                    // a column without visible cells so far gets exp(-inf) = 0
+                    Msub[tq] = Mnew == -INFINITY ? 0.0f : Mnew;
+                }
+                for (int tk = 0; tk < kv_tile; tk++) {
+                    float * kq = KQ + tk*tile_rows;
+                    for (int tq = 0; tq < tile_rows; tq++) {
+                        kq[tq] -= Msub[tq];
+                    }
+                }
+                ggml_vec_soft_max_f32(n_kq, KQ, KQ, 0.0f);
+                for (int tk = 0; tk < kv_tile; tk++) {
+                    const float * kq = KQ + tk*tile_rows;
+                    for (int tq = 0; tq < tile_rows; tq++) {
+                        S[tq] += kq[tq];
+                    }
+                }
+
+                // VKQ32 += softmax(KQ) * V
+                for (int tk = 0; tk < kv_tile; tk++) {
+                    const char * v_data = (const char *)v->data + kv_row(ic + tk)*nbv1 + iv2*nbv2 + iv3*nbv3;
+                    if (v_type == GGML_TYPE_F16) {
+                        ggml_cpu_fp16_to_fp32((const ggml_fp16_t *)v_data, V32 + tk*DV, DV);
+                    } else {
+                        memcpy(V32 + tk*DV, v_data, DV*sizeof(float));
+                    }
+                }
+                simd_gemm_at(VKQ32, KQ, V32, tile_rows, kv_tile, DV, tile_rows);
+            }
+        } else {
         {
             float * Q_f32 = (float *)Q_q;
             for (int tq = 0; tq < tile_rows; tq++) {
@@ -9518,9 +9629,10 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             }
             simd_gemm(VKQ32, KQ, V32, tile_rows, KV_TILE_SZ, DV);
         }
+        }
 
-        // sinks (apply only to valid rows in the tile and only on the first kv-chunk)
-        if (sinks && ic_start == 0) {
+        // sinks (apply only to valid rows in the tile and with split_kv only in thread 0)
+        if (sinks && (!split_kv || params->ith == 0)) {
             for (int tq = 0; tq < tile_rows; tq++) {
                 const float s = ((float *)((char *) sinks->data))[row_iq2(tq)];
 
@@ -9642,7 +9754,7 @@ bool ggml_flash_attn_ext_can_split_kv(const ggml_tensor * dst) {
     const ggml_tensor * v       = dst->src[2];
     const ggml_tensor * kv_rows = dst->src[5];
 
-    return q->ne[1] > 1 && q->ne[1] < GGML_FA_TILE_Q && q->ne[3] == 1 &&
+    return q->ne[1] < GGML_FA_TILE_Q && q->ne[3] == 1 &&
         (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16) && k->type == v->type &&
         k->ne[2] == v->ne[2] && q->ne[1]*q->ne[2] >= 8*k->ne[2] && // enough rows per KV head to pay for packing K
         (kv_rows ? kv_rows->ne[0] : k->ne[1]) >= 512;
@@ -9652,22 +9764,65 @@ bool ggml_flash_attn_ext_can_split_kv(const ggml_tensor * dst) {
 #endif
 }
 
-// Returns true if at least half of the mask is visible. Checks up to 8 rows, the result only selects the faster path.
-static bool ggml_flash_attn_ext_mask_is_dense(const ggml_tensor * mask, int64_t n_tokens, int64_t n_kv) {
-    const int64_t step = (n_tokens + 7)/8;
+// KV range [ic_start, ic_end) of thread ith when the threads split the KV cells.
+// Each range holds the same number of KV tiles with a visible cell, so a sliding window in a large cache is not left to one thread.
+static void ggml_flash_attn_ext_kv_range(const ggml_tensor * mask, int64_t n_rows, int64_t n_kv, int ith, int nth,
+        int64_t & ic_start, int64_t & ic_end) {
+    static constexpr int64_t KV_TILE_SZ = ggml_fa_tile_config::KV;
 
-    int64_t n_cells   = 0;
-    int64_t n_visible = 0;
-    for (int64_t i1 = 0; i1 < n_tokens; i1 += step) {
-        const ggml_fp16_t * mp = (const ggml_fp16_t *) ((const char *) mask->data + i1*mask->nb[1]);
-        int32_t n_row = 0;
-        for (int64_t i0 = 0; i0 < n_kv; i0++) {
-            n_row += mp[i0] != 0xfc00; // -INFINITY
+    const int64_t n_tiles = (n_kv + KV_TILE_SZ - 1)/KV_TILE_SZ;
+
+    // is tile t visible to any row of the mask
+    auto visible = [&](int64_t t) -> bool {
+        if (!mask) {
+            return true;
         }
-        n_cells   += n_kv;
-        n_visible += n_row;
+        const int64_t i0 = t*KV_TILE_SZ;
+        const int64_t n  = std::min(KV_TILE_SZ, n_kv - i0);
+        for (int64_t i2 = 0; i2 < mask->ne[2]; i2++) {
+            for (int64_t i1 = 0; i1 < n_rows; i1++) {
+                const uint16_t * mp = (const uint16_t *) ((const char *) mask->data + i1*mask->nb[1] + i2*mask->nb[2]) + i0;
+                uint16_t any = 0;
+                for (int64_t i = 0; i < n; i++) {
+                    any |= mp[i] ^ 0xfc00; // -INFINITY
+                }
+                if (any) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    int64_t n_vis = 0;
+    for (int64_t t = 0; t < n_tiles; t++) {
+        n_vis += visible(t);
     }
-    return 2*n_visible >= n_cells;
+
+    // thread ith starts at visible tile number ith*n_vis/nth
+    const int64_t v_start = ith*n_vis/nth;
+    const int64_t v_end   = (ith + 1)*n_vis/nth;
+
+    ic_start = ith == 0 ? 0 : n_kv;
+    ic_end   = ith == nth - 1 ? n_kv : 0;
+
+    int64_t v = 0;
+    for (int64_t t = 0; t < n_tiles; t++) {
+        if (!visible(t)) {
+            continue;
+        }
+        if (v == v_start && ith > 0) {
+            ic_start = t*KV_TILE_SZ;
+        }
+        if (v == v_end && ith < nth - 1) {
+            ic_end = t*KV_TILE_SZ;
+            break;
+        }
+        v++;
+    }
+    if (v_start == v_end) {
+        ic_end = ic_start; // no visible tiles for this thread
+    }
 }
 
 static void ggml_compute_forward_flash_attn_ext_f16(
@@ -9728,16 +9883,13 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
     static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
-    static constexpr int64_t KV_TILE_SZ = ggml_fa_tile_config::KV;
 
-    const bool use_split_kv_tiled = !use_ref && ggml_flash_attn_ext_can_split_kv(dst) &&
-        n_kv_cols >= nth*KV_TILE_SZ &&                                                     // at least one full KV tile per thread
-        (!dst->src[3] || ggml_flash_attn_ext_mask_is_dense(dst->src[3], neq1, n_kv_cols)); // the per-row path skips the masked cells
+    const bool use_split_kv_tiled = !use_ref && ggml_flash_attn_ext_can_split_kv(dst);
 
     if (use_split_kv_tiled) {
-        const int64_t chunk_size = (n_kv_cols + nth - 1) / nth;
-        const int64_t ic_start   = std::min(ith * chunk_size, n_kv_cols);
-        const int64_t ic_end     = std::min(ic_start + chunk_size, n_kv_cols);
+        int64_t ic_start;
+        int64_t ic_end;
+        ggml_flash_attn_ext_kv_range(dst->src[3], neq1, n_kv_cols, ith, nth, ic_start, ic_end);
 
         // total rows in q and rows per pass
         const int64_t nr = neq1*neq2;
