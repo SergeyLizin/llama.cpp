@@ -1899,6 +1899,14 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_flash_attn_ext(128, 128, 16, {4, 1}, 1100, nb, mask));
         }
     }
+    // 8 q heads per KV head and one token too, the CPU backend splits the visible KV tiles between the threads
+    for (int64_t nb : {1, 4, 16}) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {8, 1}, 1100, nb, true));
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {8, 1}, 2100, nb, true, true));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {8, 1}, 1100, nb, true, false, 0.0f, 50.0f, GGML_PREC_F32, GGML_TYPE_F32, GGML_TYPE_F32));
+        // each q head sees a different prefix of the cache
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {8, 1}, 1100, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 8));
+    }
     // neighboring q heads have different masks, and a tile of the CPU backend holds rows of several q heads
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {3, 1}, 1024, 7, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 0, 0, 2));
 
