@@ -20,12 +20,13 @@
     static constexpr int GEMM_RN = 2;
 #endif
 
-template <int RM, int RN>
+// with AT, A is stored transposed: A[i][kk] is at A[kk*lda + i]
+template <int RM, int RN, bool AT = false>
 static inline void simd_gemm_ukernel(
     float       * GGML_RESTRICT C,
     const float * GGML_RESTRICT A,
     const float * GGML_RESTRICT B,
-    int K, int N)
+    int K, int N, int lda = 0)
 {
     static constexpr int KN = GGML_F32_EPR;
 
@@ -42,7 +43,7 @@ static inline void simd_gemm_ukernel(
             Bv[r] = GGML_F32_VEC_LOAD(B + kk * N + r * KN);
         }
         for (int64_t i = 0; i < RM; i++) {
-            GGML_F32_VEC p = GGML_F32_VEC_SET1(A[i * K + kk]);
+            GGML_F32_VEC p = GGML_F32_VEC_SET1(AT ? A[kk * lda + i] : A[i * K + kk]);
             for (int r = 0; r < RN; r++) {
                 acc[i][r] = GGML_F32_VEC_FMA(acc[i][r], Bv[r], p);
             }
@@ -56,13 +57,14 @@ static inline void simd_gemm_ukernel(
     }
 }
 
-template <int RM>
+template <int RM, bool AT = false>
 static inline void simd_gemm_ukernel_tail(
     float       * GGML_RESTRICT C,
     const float * GGML_RESTRICT A,
     const float * GGML_RESTRICT B,
-    int K, int N, int cols)
+    int K, int N, int cols, int lda = 0)
 {
+#define A_AT(i, kk) (AT ? A[(kk) * lda + (i)] : A[(i) * K + (kk)])
 #if defined(__AVX512F__)
     const __mmask16 mask = (1u << cols) - 1;
     __m512 acc[RM];
@@ -72,7 +74,7 @@ static inline void simd_gemm_ukernel_tail(
     for (int64_t kk = 0; kk < K; kk++) {
         const __m512 b = _mm512_maskz_loadu_ps(mask, B + kk * N);
         for (int64_t i = 0; i < RM; i++) {
-            acc[i] = _mm512_mask3_fmadd_ps(_mm512_set1_ps(A[i * K + kk]), b, acc[i], mask);
+            acc[i] = _mm512_mask3_fmadd_ps(_mm512_set1_ps(A_AT(i, kk)), b, acc[i], mask);
         }
     }
     for (int64_t i = 0; i < RM; i++) {
@@ -87,7 +89,7 @@ static inline void simd_gemm_ukernel_tail(
     for (int64_t kk = 0; kk < K; kk++) {
         const __m256 b = _mm256_maskload_ps(B + kk * N, mask);
         for (int64_t i = 0; i < RM; i++) {
-            acc[i] = GGML_F32_VEC_FMA(acc[i], b, _mm256_set1_ps(A[i * K + kk]));
+            acc[i] = GGML_F32_VEC_FMA(acc[i], b, _mm256_set1_ps(A_AT(i, kk)));
         }
     }
     for (int64_t i = 0; i < RM; i++) {
@@ -98,12 +100,13 @@ static inline void simd_gemm_ukernel_tail(
         for (int64_t i = 0; i < RM; i++) {
             float a = C[i * N + j];
             for (int64_t kk = 0; kk < K; kk++) {
-                a += A[i * K + kk] * B[kk * N + j];
+                a += A_AT(i, kk) * B[kk * N + j];
             }
             C[i * N + j] = a;
         }
     }
 #endif
+#undef A_AT
 }
 
 // C[M x N] += A[M x K] * B[K x N]
@@ -146,6 +149,48 @@ static void simd_gemm(
         }
 
         A += K;
+        C += N;
+    }
+}
+// C[M x N] += A[M x K] * B[K x N], with A stored transposed as [K x lda]
+static void simd_gemm_at(
+    float       * GGML_RESTRICT C,
+    const float * GGML_RESTRICT A,
+    const float * GGML_RESTRICT B,
+    int M, int K, int N, int lda)
+{
+    static constexpr int KN = GGML_F32_EPR;
+
+    int64_t ii = 0;
+    for (; ii + GEMM_RM <= M; ii += GEMM_RM) {
+        int64_t jj = 0;
+        for (; jj + GEMM_RN * KN <= N; jj += GEMM_RN * KN) {
+            simd_gemm_ukernel<GEMM_RM, GEMM_RN, true>(C + jj, A, B + jj, K, N, lda);
+        }
+        for (; jj + KN <= N; jj += KN) {
+            simd_gemm_ukernel<GEMM_RM, 1, true>(C + jj, A, B + jj, K, N, lda);
+        }
+        if (jj < N) {
+            simd_gemm_ukernel_tail<GEMM_RM, true>(C + jj, A, B + jj, K, N, N - jj, lda);
+        }
+
+        A += GEMM_RM;
+        C += GEMM_RM * N;
+    }
+
+    for (; ii < M; ii++) {
+        int64_t jj = 0;
+        for (; jj + GEMM_RN * KN <= N; jj += GEMM_RN * KN) {
+            simd_gemm_ukernel<1, GEMM_RN, true>(C + jj, A, B + jj, K, N, lda);
+        }
+        for (; jj + KN <= N; jj += KN) {
+            simd_gemm_ukernel<1, 1, true>(C + jj, A, B + jj, K, N, lda);
+        }
+        if (jj < N) {
+            simd_gemm_ukernel_tail<1, true>(C + jj, A, B + jj, K, N, N - jj, lda);
+        }
+
+        A += 1;
         C += N;
     }
 }
@@ -240,6 +285,24 @@ static void simd_gemm(
     rvv_simd_gemm_dispatch_tail<GEMM_RM - 1>(C, A, B, K, N, KN, remaining_rows);
 }
 
+// C[M x N] += A[M x K] * B[K x N], with A stored transposed as [K x lda]
+static void simd_gemm_at(
+    float       * GGML_RESTRICT C,
+    const float * GGML_RESTRICT A,
+    const float * GGML_RESTRICT B,
+    int M, int K, int N, int lda)
+{
+    for (int64_t i = 0; i < M; i++) {
+        for (int64_t j = 0; j < N; j++) {
+            float sum = C[i * N + j];
+            for (int64_t kk = 0; kk < K; kk++) {
+                sum += A[kk * lda + i] * B[kk * N + j];
+            }
+            C[i * N + j] = sum;
+        }
+    }
+}
+
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
@@ -257,6 +320,24 @@ static void simd_gemm(
             float sum = C[i * N + j];
             for (int64_t kk = 0; kk < K; kk++) {
                 sum += A[i * K + kk] * B[kk * N + j];
+            }
+            C[i * N + j] = sum;
+        }
+    }
+}
+
+// C[M x N] += A[M x K] * B[K x N], with A stored transposed as [K x lda]
+static void simd_gemm_at(
+    float       * GGML_RESTRICT C,
+    const float * GGML_RESTRICT A,
+    const float * GGML_RESTRICT B,
+    int M, int K, int N, int lda)
+{
+    for (int64_t i = 0; i < M; i++) {
+        for (int64_t j = 0; j < N; j++) {
+            float sum = C[i * N + j];
+            for (int64_t kk = 0; kk < K; kk++) {
+                sum += A[kk * lda + i] * B[kk * N + j];
             }
             C[i * N + j] = sum;
         }
