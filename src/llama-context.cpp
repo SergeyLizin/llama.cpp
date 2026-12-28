@@ -2991,7 +2991,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                if (n_outputs == n_outputs_all && ggml_is_contiguous(t_logits) &&
+                const bool is_last_ubatch = n_tokens_prev + ubatch.n_tokens == n_tokens_all;
+                if (n_outputs == n_outputs_all && is_last_ubatch && ggml_is_contiguous(t_logits) &&
                     ggml_backend_dev_type(ggml_backend_get_device(backend_res)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
                     ggml_backend_buffer_is_host(t_logits->view_src ? t_logits->view_src->buffer : t_logits->buffer)) {
                     // all logits are in one tensor in host memory, and it stays intact until the next graph:
