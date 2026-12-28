@@ -9,6 +9,8 @@
 #include "vec.h"
 
 #include <algorithm>
+#include <numeric>
+#include <vector>
 #include <cfloat>
 #include <cmath>
 
@@ -3274,12 +3276,17 @@ static void ggml_compute_forward_geglu_f32(
 
     const int32_t swapped = ggml_get_op_params_i32(dst, 1);
 
-    // rows per thread
-    const int dr = (nr + nth - 1)/nth;
+    // with fewer rows than threads (small batches) split the columns, otherwise the rows
+    const bool split_cols = nr < nth;
 
-    // row range for this thread
-    const int ir0 = dr*ith;
+    const int dr = split_cols ? nr : (nr + nth - 1)/nth;
+    const int dc = split_cols ? GGML_PAD((nc + nth - 1)/nth, 16) : nc;
+
+    // row and column range for this thread
+    const int ir0 = split_cols ? 0 : dr*ith;
     const int ir1 = MIN(ir0 + dr, nr);
+    const int ic0 = split_cols ? MIN(dc*ith, nc) : 0;
+    const int ic1 = MIN(ic0 + dc, nc);
 
     for (int i1 = ir0; i1 < ir1; i1++) {
         float * src0_p = (float *) (src0_d + i1*src0_o);
@@ -3290,10 +3297,10 @@ static void ggml_compute_forward_geglu_f32(
             src1_p += swapped ? 0 : nc;
         }
 
-        ggml_vec_geglu_f32(nc, (float *) ((char *) dst->data + i1*(dst->nb[1])), src0_p, src1_p);
+        ggml_vec_geglu_f32(ic1 - ic0, (float *) ((char *) dst->data + i1*(dst->nb[1])) + ic0, src0_p + ic0, src1_p + ic0);
 
 #ifndef NDEBUG
-        for (int k = 0; k < nc; k++) {
+        for (int k = ic0; k < ic1; k++) {
             const float x = ((float *) ((char *) dst->data + i1*( dst->nb[1])))[k];
             GGML_UNUSED(x);
             assert(!isnan(x));
@@ -8925,6 +8932,42 @@ static void ggml_compute_forward_top_k_f32(
     const int top_k = ne0;
 
     int32_t * tmp = (int32_t *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32) * ith;
+
+    // a single long row (sampling from the logits): every thread selects the top k of its own columns, thread 0 merges them
+    if (nr == 1 && nth > 1 && ne00 >= 16384 && top_k <= 256) {
+        const float * src_data = (const float *) src0->data;
+
+        const auto first = [&](int64_t t) { return ne00*t/nth; };
+
+        const int64_t j0 = first(ith);
+        const int64_t j1 = first(ith + 1);
+
+        std::iota(tmp, tmp + (j1 - j0), (int32_t) j0);
+        std::partial_sort(tmp, tmp + MIN((int64_t) top_k, j1 - j0), tmp + (j1 - j0), cmp_top_k{src_data});
+
+        ggml_barrier(params->threadpool);
+
+        if (ith == 0) {
+            // the other threads are done with their buffers, only the first top_k of each one are read
+            std::vector<int32_t> cand;
+            cand.reserve((size_t) top_k*nth);
+            for (int t = 0; t < nth; t++) {
+                const int32_t * tmp_t = (const int32_t *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32)*t;
+                cand.insert(cand.end(), tmp_t, tmp_t + MIN((int64_t) top_k, first(t + 1) - first(t)));
+            }
+
+            std::partial_sort(cand.begin(), cand.begin() + top_k, cand.end(), cmp_top_k{src_data});
+
+            int32_t * dst_data = (int32_t *) dst->data;
+            std::copy(cand.begin(), cand.begin() + top_k, dst_data);
+
+            // emphasize that the order is not important
+            if (top_k > 1) {
+                std::swap(dst_data[0], dst_data[1]);
+            }
+        }
+        return;
+    }
 
     for (int64_t i = ith; i < nr; i += nth) {
         const float * src_data = (float *)((char *) src0->data + i*nb01);
