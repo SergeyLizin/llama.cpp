@@ -22,6 +22,20 @@ bool ggml_cpu_extra_compute_forward(struct ggml_compute_params * params, struct 
     return false;
 }
 
+bool ggml_cpu_extra_compute_forward_mul_mat_group(struct ggml_compute_params * params, const struct ggml_cpu_mul_mat_group * group) {
+    for (auto extra : ggml_backend_cpu_get_extra_buffer_types()) {
+        if (extra && extra->context) {
+            auto buf_extra     = (ggml::cpu::extra_buffer_type *) extra->context;
+            auto tensor_traits = buf_extra->get_tensor_traits(group->ops[0]);
+            if (tensor_traits) {
+                return (group->n_ops == 1 || tensor_traits == buf_extra->get_tensor_traits(group->ops[1])) &&
+                       tensor_traits->compute_forward_mul_mat_group(params, group);
+            }
+        }
+    }
+    return false;
+}
+
 bool ggml_cpu_extra_work_size(int n_threads, const struct ggml_tensor * op, size_t * size) {
     for (auto extra : ggml_backend_cpu_get_extra_buffer_types()) {
         if (extra && extra->context) {
