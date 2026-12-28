@@ -3274,7 +3274,7 @@ static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_in
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
-        const struct ggml_compute_params * params,
+        struct ggml_compute_params * params,
         const struct ggml_cplan * cplan) {
 
     if (ggml_cpu_disable_fusion || cplan->use_ref) {
@@ -3299,6 +3299,18 @@ static int ggml_cpu_try_fuse_ops(
                 ggml_compute_forward_rms_norm_mul_fused(params, node, mul_node);
                 return 1;
             }
+        }
+    }
+
+    if (node->op == GGML_OP_MUL_MAT && node_n + 1 < cgraph->n_nodes) {
+        // two MUL_MATs of the same input (e.g. the up and gate projections of a GLU): convert the input once
+        struct ggml_tensor * next = cgraph->nodes[node_n + 1];
+        if (next->op == GGML_OP_MUL_MAT && (next->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+            next->src[1]       == node->src[1]       &&
+            next->src[0]->type == node->src[0]->type &&
+            ggml_are_same_shape(next->src[0], node->src[0]) &&
+            ggml_cpu_extra_compute_forward_mul_mat_pair(params, node, next)) {
+            return 1;
         }
     }
 

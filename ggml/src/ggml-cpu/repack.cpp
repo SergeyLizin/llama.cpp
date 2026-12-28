@@ -5071,7 +5071,16 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
         if (op->op != GGML_OP_MUL_MAT) {
             return false;
         }
-        forward_mul_mat(params, op);
+        forward_mul_mat(params, &op, 1);
+        return true;
+    }
+
+    bool compute_forward_mul_mat_pair(struct ggml_compute_params * params, struct ggml_tensor * op0, struct ggml_tensor * op1) override {
+        if (op0->op != GGML_OP_MUL_MAT || op1->op != GGML_OP_MUL_MAT) {
+            return false;
+        }
+        ggml_tensor * ops[2] = { op0, op1 };
+        forward_mul_mat(params, ops, 2);
         return true;
     }
 
@@ -5084,10 +5093,12 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
         }
     }
 
-    void forward_mul_mat(ggml_compute_params * params, ggml_tensor * op) {
+    // the ops have the same src[1] and src[0] of the same shape
+    void forward_mul_mat(ggml_compute_params * params, ggml_tensor ** ops, int n_ops) {
+        const ggml_tensor * op   = ops[0];
         const ggml_tensor * src0 = op->src[0];
         const ggml_tensor * src1 = op->src[1];
-        ggml_tensor *       dst  = op;
+        const ggml_tensor * dst  = op;
 
         GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -5149,14 +5160,15 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
         }
         ggml_barrier(params->threadpool);
 
-        for (int64_t c = ith; c < nc; c = ggml_threadpool_chunk_add(params->threadpool, 1)) {
-            const int64_t c0  = c % nchunk0;
-            const int64_t i12 = c / nchunk0;
+        for (int64_t c = ith; c < nc * n_ops; c = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+            const ggml_tensor * cur = ops[c / nc];
+            const int64_t c0  = (c % nc) % nchunk0;
+            const int64_t i12 = (c % nc) / nchunk0;
             const int64_t s0  = c0 * dr0;
             const int64_t e0  = MIN(s0 + dr0, nr0);
             if (s0 < e0) {
-                gemm_vnni<TYPE, NR>((int) ne00, (float *) ((char *) dst->data + i12 * nb2) + s0, nb1 / nb0,
-                                    (const char *) src0->data + s0 * nb01, wdata + i12 * ne11 * nbw1,
+                gemm_vnni<TYPE, NR>((int) ne00, (float *) ((char *) cur->data + i12 * cur->nb[2]) + s0, cur->nb[1] / nb0,
+                                    (const char *) cur->src[0]->data + s0 * nb01, wdata + i12 * ne11 * nbw1,
                                     waux + i12 * ne11 * nba1, (int) ne11, (int) (e0 - s0));
             }
         }
