@@ -280,7 +280,8 @@ bool server_http_context::init_listener(const common_params & params) {
 
         res.status = 500;
         res.set_content(message, "text/plain");
-        SRV_ERR("got exception: %s\n", message.c_str());
+        SRV_ERR("%s", "got unhandled exception\n");
+        SRV_DBG("got exception: %s\n", message.c_str());
     });
 
     srv->set_error_handler([](const httplib::Request &, httplib::Response & res) {

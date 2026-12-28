@@ -788,7 +788,9 @@ bool llama_grammar_parser::parse(const char * src) {
             }
         }
     } catch (const std::exception & err) {
-        fprintf(stderr, "%s: error parsing grammar: %s\n\n%s\n", __func__, err.what(), src);
+        // err and src quote the grammar, which can come from a request
+        LLAMA_LOG_ERROR("%s: error parsing grammar\n", __func__);
+        LLAMA_LOG_DEBUG("%s: error parsing grammar: %s\n\n%s\n", __func__, err.what(), src);
         rules.clear();
         return false;
     }
