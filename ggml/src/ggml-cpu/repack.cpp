@@ -5065,6 +5065,8 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
         const int64_t ne10  = op->src[1]->ne[0];
         const int64_t nrows = ggml_nrows(op->src[1]);
         size                = (size_t) nrows * (ggml_row_size(GGML_TYPE_Q8_0, ne10) + aux_row_bytes(ne10)) + 64;
+        // A * x of up to two LoRA adapters
+        size += (size_t) nrows * 2 * GGML_CPU_LORA_MAX_RANK * sizeof(float) + 64;
         return true;
     }
 
@@ -5073,19 +5075,24 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
             return false;
         }
         if (ggml_cpu_try() & (GGML_CPU_TRY_SPLIT_QUANT | GGML_CPU_TRY_STATIC)) {
-            forward_mul_mat(params, &op, 1, nullptr);
+            ggml_cpu_mul_mat_group group = {};
+            group.n_ops  = 1;
+            group.ops[0] = op;
+            group.dst[0] = op;
+            forward_mul_mat(params, group);
         } else {
             forward_mul_mat_queue(params, op);
         }
         return true;
     }
 
-    bool compute_forward_mul_mat_pair(struct ggml_compute_params * params, struct ggml_tensor * op0, struct ggml_tensor * op1, struct ggml_tensor * glu) override {
-        if (op0->op != GGML_OP_MUL_MAT || op1->op != GGML_OP_MUL_MAT) {
-            return false;
+    bool compute_forward_mul_mat_group(struct ggml_compute_params * params, const struct ggml_cpu_mul_mat_group * group) override {
+        for (int i = 0; i < group->n_ops; i++) {
+            if (group->ops[i]->op != GGML_OP_MUL_MAT) {
+                return false;
+            }
         }
-        ggml_tensor * ops[2] = { op0, op1 };
-        forward_mul_mat(params, ops, 2, glu);
+        forward_mul_mat(params, *group);
         return true;
     }
 
@@ -5098,10 +5105,55 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
         }
     }
 
-    static void gemm_range(const ggml_tensor * op, int64_t s0, int64_t e0, int64_t i12, const char * wdata, const char * waux, size_t nbw1, size_t nba1) {
+    static float lora_dot(const ggml_fp16_t * a, const float * x, int64_t n) {
+        float   res = 0.0f;
+        int64_t i   = 0;
+#    if defined(__AVX512F__)
+        __m512 sum[4] = { _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps() };
+        for (; i + 64 <= n; i += 64) {
+            for (int j = 0; j < 4; j++) {
+                sum[j] = _mm512_fmadd_ps(_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (a + i + 16 * j))), _mm512_loadu_ps(x + i + 16 * j), sum[j]);
+            }
+        }
+        for (; i + 16 <= n; i += 16) {
+            sum[0] = _mm512_fmadd_ps(_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (a + i))), _mm512_loadu_ps(x + i), sum[0]);
+        }
+        res = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(sum[0], sum[1]), _mm512_add_ps(sum[2], sum[3])));
+#    endif
+        for (; i < n; i++) {
+            res += GGML_CPU_FP16_TO_FP32(a[i]) * x[i];
+        }
+        return res;
+    }
+
+    // dst[s0, e0) = result of the op + scale * B * ax
+    static void lora_range(const ggml_cpu_mul_mat_group & group, int i, int64_t s0, int64_t e0, int64_t i12, const float * ax) {
+        const ggml_tensor * op   = group.ops[i];
+        const ggml_tensor * dst  = group.dst[i];
+        const ggml_tensor * b    = group.lora_b[i];
+        const int64_t       rank = b->ne[0];
+        const int64_t       ne11 = op->ne[1];
+        for (int64_t i11 = 0; i11 < ne11; i11++) {
+            float *       y = (float *) ((char *) dst->data + i11 * dst->nb[1] + i12 * dst->nb[2]);
+            const float * t = ax + (i12 * ne11 + i11) * GGML_CPU_LORA_MAX_RANK;
+            for (int64_t s = s0; s < e0; s++) {
+                y[s] += group.lora_scale[i] * lora_dot((const ggml_fp16_t *) ((const char *) b->data + s * b->nb[1]), t, rank);
+            }
+        }
+    }
+
+    static void group_range(const ggml_cpu_mul_mat_group & group, int i, int64_t s0, int64_t e0, int64_t i12,
+                            const char * wdata, const char * waux, size_t nbw1, size_t nba1, const float * wlora, int64_t nrows1) {
+        gemm_range(group.ops[i], group.dst[i], s0, e0, i12, wdata, waux, nbw1, nba1);
+        if (group.lora_a[i]) {
+            lora_range(group, i, s0, e0, i12, wlora + i * nrows1 * GGML_CPU_LORA_MAX_RANK);
+        }
+    }
+
+    static void gemm_range(const ggml_tensor * op, const ggml_tensor * dst, int64_t s0, int64_t e0, int64_t i12, const char * wdata, const char * waux, size_t nbw1, size_t nba1) {
         const ggml_tensor * src0 = op->src[0];
         const int64_t       ne11 = op->src[1]->ne[1];
-        gemm_vnni<TYPE, NR>((int) src0->ne[0], (float *) ((char *) op->data + i12 * op->nb[2]) + s0, op->nb[1] / sizeof(float),
+        gemm_vnni<TYPE, NR>((int) src0->ne[0], (float *) ((char *) dst->data + i12 * dst->nb[2]) + s0, dst->nb[1] / sizeof(float),
                             (const char *) src0->data + s0 * src0->nb[1], wdata + i12 * ne11 * nbw1, waux + i12 * ne11 * nba1,
                             (int) ne11, (int) (e0 - s0));
     }
@@ -5189,8 +5241,12 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
         }
     }
 
-    // the ops have the same src[1] and src[0] of the same shape, glu is the GEGLU of their results
-    void forward_mul_mat(ggml_compute_params * params, ggml_tensor ** ops, int n_ops, ggml_tensor * glu) {
+    // the ops have the same src[1] and src[0] of the same shape, see ggml_cpu_mul_mat_group
+    void forward_mul_mat(ggml_compute_params * params, const ggml_cpu_mul_mat_group & group) {
+        ggml_tensor * const * ops   = group.ops;
+        const int             n_ops = group.n_ops;
+        ggml_tensor *         glu   = group.glu;
+
         const ggml_tensor * op   = ops[0];
         const ggml_tensor * src0 = op->src[0];
         const ggml_tensor * src1 = op->src[1];
@@ -5217,7 +5273,8 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
 
         char * wdata = (char *) params->wdata;
         char * waux  = (char *) GGML_PAD((uintptr_t) (wdata + nrows1 * nbw1), 64);
-        GGML_ASSERT(waux + nrows1 * nba1 <= wdata + params->wsize);
+        float * wlora = (float *) GGML_PAD((uintptr_t) (waux + nrows1 * nba1), 64);
+        GGML_ASSERT((char *) (wlora + nrows1 * 2 * GGML_CPU_LORA_MAX_RANK) <= wdata + params->wsize);
 
         const ggml_from_float_t from_float = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
 
@@ -5243,6 +5300,25 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
             }
         }
 
+        // LoRA: A * x before the barrier, the results can be placed over src[1].
+        // From the last thread down: with few rows the first threads have converted the activations.
+        for (int i = 0; i < n_ops; i++) {
+            const ggml_tensor * a = group.lora_a[i];
+            if (!a) {
+                continue;
+            }
+            const int64_t n   = nrows1 * a->ne[1];
+            const int     itr = nth - 1 - ith;
+            for (int64_t c = n * itr / nth; c < n * (itr + 1) / nth; c++) {
+                const int64_t ir  = c / a->ne[1];
+                const int64_t k   = c % a->ne[1];
+                const int64_t i12 = ir / ne11;
+                const int64_t i11 = ir - i12 * ne11;
+                wlora[(i * nrows1 + ir) * GGML_CPU_LORA_MAX_RANK + k] =
+                    lora_dot((const ggml_fp16_t *) ((const char *) a->data + k * a->nb[1]), (const float *) ((const char *) src1->data + i11 * nb11 + i12 * nb12), ne10);
+            }
+        }
+
         if (ggml_cpu_try() & GGML_CPU_TRY_STATIC) {
             ggml_barrier(params->threadpool);
 
@@ -5254,14 +5330,14 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
             for (int64_t i12 = 0; i12 < ne12; i12++) {
                 if (!glu) {
                     for (int i = 0; i < n_ops && s0 < e0; i++) {
-                        gemm_range(ops[i], s0, e0, i12, wdata, waux, nbw1, nba1);
+                        group_range(group, i, s0, e0, i12, wdata, waux, nbw1, nba1, wlora, nrows1);
                     }
                     continue;
                 }
                 for (int64_t s = s0; s < e0; s += step) {
                     const int64_t e = MIN(s + step, e0);
-                    gemm_range(ops[0], s, e, i12, wdata, waux, nbw1, nba1);
-                    gemm_range(ops[1], s, e, i12, wdata, waux, nbw1, nba1);
+                    group_range(group, 0, s, e, i12, wdata, waux, nbw1, nba1, wlora, nrows1);
+                    group_range(group, 1, s, e, i12, wdata, waux, nbw1, nba1, wlora, nrows1);
                     for (int64_t i11 = 0; i11 < ne11; i11++) {
                         const size_t off = i11 * nb1 + i12 * nb2 + s * sizeof(float);
                         ggml_vec_geglu_f32((int) (e - s), (float *) ((char *) glu->data + off),

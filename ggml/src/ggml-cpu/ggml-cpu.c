@@ -3271,6 +3271,76 @@ struct ggml_cplan ggml_graph_plan(
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
 
+// Add the MUL_MAT at node_n, with its LoRA adapter if there is one, to the group.
+// Returns the number of nodes it takes, or 0 if it does not belong to the group.
+static int ggml_cpu_group_add(const struct ggml_cgraph * cgraph, const int node_n, struct ggml_cpu_mul_mat_group * group) {
+    if (node_n >= cgraph->n_nodes) {
+        return 0;
+    }
+
+    struct ggml_tensor * op = cgraph->nodes[node_n];
+    if (op->op != GGML_OP_MUL_MAT || (op->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return 0;
+    }
+
+    const int i = group->n_ops;
+    if (i == 1) {
+        // convert the input once, e.g. for the up and gate projections of a GLU
+        const struct ggml_tensor * op0 = group->ops[0];
+        if (op->src[1] != op0->src[1] || op->src[0]->type != op0->src[0]->type || !ggml_are_same_shape(op->src[0], op0->src[0])) {
+            return 0;
+        }
+    }
+
+    group->n_ops  = i + 1;
+    group->ops[i] = op;
+    group->dst[i] = op;
+
+    // ADD(MUL_MAT(w, x), SCALE(MUL_MAT(b, MUL_MAT(a, x))))
+    if (!(ggml_cpu_try() & GGML_CPU_TRY_STATIC) || !(ggml_cpu_try() & GGML_CPU_TRY_LORA) || node_n + 4 >= cgraph->n_nodes) {
+        return 1;
+    }
+
+    struct ggml_tensor * ax  = cgraph->nodes[node_n + 1];
+    struct ggml_tensor * bax = cgraph->nodes[node_n + 2];
+    struct ggml_tensor * scl = cgraph->nodes[node_n + 3];
+    struct ggml_tensor * add = cgraph->nodes[node_n + 4];
+
+    if (ax->op != GGML_OP_MUL_MAT || bax->op != GGML_OP_MUL_MAT || scl->op != GGML_OP_SCALE || add->op != GGML_OP_ADD ||
+        ax->src[1] != op->src[1] || bax->src[1] != ax || scl->src[0] != bax || add->src[0] != op || add->src[1] != scl) {
+        return 1;
+    }
+
+    for (int k = 0; k < 5; k++) {
+        const struct ggml_tensor * t = cgraph->nodes[node_n + k];
+        if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return 1;
+        }
+        // SCALE can be a view of its source, only the last result may be used elsewhere
+        if (k < 4 && ((t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || ggml_node_get_use_count(cgraph, node_n + k) != 1)) {
+            return 1;
+        }
+    }
+
+    const struct ggml_tensor * a = ax->src[0];
+    const struct ggml_tensor * b = bax->src[0];
+
+    if (a->type != GGML_TYPE_F16 || b->type != GGML_TYPE_F16 || a->extra || b->extra ||
+        !ggml_is_contiguous(a) || !ggml_is_contiguous(b) || a->ne[1] > GGML_CPU_LORA_MAX_RANK ||
+        a->ne[2]*a->ne[3] != 1 || b->ne[2]*b->ne[3] != 1 ||
+        op->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 || !ggml_are_same_shape(add, op) || !ggml_are_same_shape(add, scl) ||
+        ggml_get_op_params_f32(scl, 1) != 0.0f) {
+        return 1;
+    }
+
+    group->dst[i]        = add;
+    group->lora_a[i]     = a;
+    group->lora_b[i]     = b;
+    group->lora_scale[i] = ggml_get_op_params_f32(scl, 0);
+
+    return 5;
+}
+
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
@@ -3302,34 +3372,35 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
-    if (node->op == GGML_OP_MUL_MAT && node_n + 1 < cgraph->n_nodes && (ggml_cpu_try() & GGML_CPU_TRY_PAIR)) {
-        // two MUL_MATs of the same input (e.g. the up and gate projections of a GLU): convert the input once
-        struct ggml_tensor * next = cgraph->nodes[node_n + 1];
-        if (next->op == GGML_OP_MUL_MAT && (next->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
-            next->src[1]       == node->src[1]       &&
-            next->src[0]->type == node->src[0]->type &&
-            ggml_are_same_shape(next->src[0], node->src[0])) {
-            struct ggml_tensor * glu = NULL;
-            if ((ggml_cpu_try() & GGML_CPU_TRY_STATIC) && (ggml_cpu_try() & GGML_CPU_TRY_UP_GATE) && node_n + 2 < cgraph->n_nodes) {
-                struct ggml_tensor * t = cgraph->nodes[node_n + 2];
-                if (t->op == GGML_OP_GLU && ggml_get_glu_op(t) == GGML_GLU_OP_GEGLU && (t->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
-                    t->type == GGML_TYPE_F32 && ggml_are_same_shape(t, node) &&
-                    ((t->src[0] == node && t->src[1] == next) || (t->src[0] == next && t->src[1] == node)) &&
-                    ggml_is_contiguous(t) && ggml_is_contiguous(node) && ggml_is_contiguous(next)) {
-                    // the result can be written in place, but not across other columns of the sources
-                    const char * d = (const char *) t->data;
-                    const size_t n = ggml_nbytes(t);
-                    bool ok = true;
-                    for (int i = 0; i < 2; i++) {
-                        const char * s = (const char *) t->src[i]->data;
-                        ok = ok && (d == s || d + n <= s || s + n <= d);
-                    }
-                    glu = ok ? t : NULL;
+    if (node->op == GGML_OP_MUL_MAT && (ggml_cpu_try() & GGML_CPU_TRY_PAIR)) {
+        struct ggml_cpu_mul_mat_group group = { 0 };
+
+        const int n0 = ggml_cpu_group_add(cgraph, node_n, &group);
+        const int n1 = n0 > 0 ? ggml_cpu_group_add(cgraph, node_n + n0, &group) : 0;
+
+        if (n1 > 0 && (ggml_cpu_try() & GGML_CPU_TRY_STATIC) && (ggml_cpu_try() & GGML_CPU_TRY_UP_GATE) && node_n + n0 + n1 < cgraph->n_nodes) {
+            struct ggml_tensor * t  = cgraph->nodes[node_n + n0 + n1];
+            struct ggml_tensor * d0 = group.dst[0];
+            struct ggml_tensor * d1 = group.dst[1];
+            if (t->op == GGML_OP_GLU && ggml_get_glu_op(t) == GGML_GLU_OP_GEGLU && (t->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                t->type == GGML_TYPE_F32 && ggml_are_same_shape(t, d0) &&
+                ((t->src[0] == d0 && t->src[1] == d1) || (t->src[0] == d1 && t->src[1] == d0)) &&
+                ggml_is_contiguous(t) && ggml_is_contiguous(d0) && ggml_is_contiguous(d1)) {
+                // the result can be written in place, but not across other columns of the sources
+                const char * d = (const char *) t->data;
+                const size_t n = ggml_nbytes(t);
+                bool ok = true;
+                for (int i = 0; i < 2; i++) {
+                    const char * s = (const char *) t->src[i]->data;
+                    ok = ok && (d == s || d + n <= s || s + n <= d);
                 }
+                group.glu = ok ? t : NULL;
             }
-            if (ggml_cpu_extra_compute_forward_mul_mat_pair(params, node, next, glu)) {
-                return glu ? 2 : 1;
-            }
+        }
+
+        const int n_nodes = n0 + n1 + (group.glu ? 1 : 0);
+        if (n_nodes > 1 && ggml_cpu_extra_compute_forward_mul_mat_group(params, &group)) {
+            return n_nodes - 1;
         }
     }
 

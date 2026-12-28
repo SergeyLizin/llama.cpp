@@ -32,14 +32,14 @@ int ggml_cpu_try(void) {
     return bits;
 }
 
-bool ggml_cpu_extra_compute_forward_mul_mat_pair(struct ggml_compute_params * params, struct ggml_tensor * op0, struct ggml_tensor * op1, struct ggml_tensor * glu) {
+bool ggml_cpu_extra_compute_forward_mul_mat_group(struct ggml_compute_params * params, const struct ggml_cpu_mul_mat_group * group) {
     for (auto extra : ggml_backend_cpu_get_extra_buffer_types()) {
         if (extra && extra->context) {
             auto buf_extra     = (ggml::cpu::extra_buffer_type *) extra->context;
-            auto tensor_traits = buf_extra->get_tensor_traits(op0);
+            auto tensor_traits = buf_extra->get_tensor_traits(group->ops[0]);
             if (tensor_traits) {
-                return tensor_traits == buf_extra->get_tensor_traits(op1) &&
-                       tensor_traits->compute_forward_mul_mat_pair(params, op0, op1, glu);
+                return (group->n_ops == 1 || tensor_traits == buf_extra->get_tensor_traits(group->ops[1])) &&
+                       tensor_traits->compute_forward_mul_mat_group(params, group);
             }
         }
     }
