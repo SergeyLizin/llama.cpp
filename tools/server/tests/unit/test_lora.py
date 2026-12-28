@@ -186,6 +186,8 @@ def test_lora_alias():
         assert res.status_code == 200
         if path == "/completion":
             return res.body["content"]
+        if path == "/v1/messages":
+            return "".join(block.get("text", "") for block in res.body["content"])
         choice = res.body["choices"][0]
         return choice["message"]["content"] if "message" in choice else choice["text"]
 
@@ -194,6 +196,13 @@ def test_lora_alias():
     lora_on   = [{"id": 0, "scale": 1.0}]
     chat      = {"path": "/v1/chat/completions", "messages": [{"role": "user", "content": "Look in thy glass"}]}
     oai       = {"path": "/v1/completions"}
+
+    anthropic = {**chat, "path": "/v1/messages"}
+
+    # /v1/messages does not pass the "lora" field through, only the name
+    assert complete(model="moe:off",  **anthropic) == complete(lora=lora_off,  **chat)
+    assert complete(model="moe:half", **anthropic) == complete(lora=lora_half, **chat)
+    assert complete(model="moe:on",   **anthropic) == complete(lora=lora_on,   **chat)
 
     for kwargs in [{}, chat, oai]:
         expected_off, expected_half, expected_on = [complete(lora=lora, **kwargs) for lora in (lora_off, lora_half, lora_on)]
