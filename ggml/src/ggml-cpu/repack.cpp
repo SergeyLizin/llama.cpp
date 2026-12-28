@@ -5114,15 +5114,33 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
 
         const ggml_from_float_t from_float = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
 
-        // Both phases go through the threadpool chunk counter: [0, nq) are 8-row activation quantization
-        // chunks, [nq, nq + nc) are output-column chunks; a thread crosses the barrier exactly once.
-        const int64_t qchunk = 8;
-        const int64_t nq     = (nrows1 + qchunk - 1) / qchunk;
+        // Activations: whole rows per thread, or a range of blocks of every row when there are fewer rows than threads.
+        if (nrows1 >= nth) {
+            for (int64_t ir = nrows1 * ith / nth; ir < nrows1 * (ith + 1) / nth; ir++) {
+                const int64_t i12 = ir / ne11;
+                const int64_t i11 = ir - i12 * ne11;
+                from_float((const float *) ((const char *) src1->data + i11 * nb11 + i12 * nb12), wdata + ir * nbw1, ne10);
+                ggml_q8_0_vnni_comp(wdata + ir * nbw1, waux + ir * nba1, ne10);
+            }
+        } else {
+            const int64_t nb = ne10 / QK8_0;
+            const int64_t b0 = nb * ith / nth;
+            const int64_t b1 = nb * (ith + 1) / nth;
+            for (int64_t ir = 0; ir < nrows1 && b0 < b1; ir++) {
+                const int64_t i12 = ir / ne11;
+                const int64_t i11 = ir - i12 * ne11;
+                const float * src = (const float *) ((const char *) src1->data + i11 * nb11 + i12 * nb12) + b0 * QK8_0;
+                char * q = wdata + ir * nbw1 + b0 * ggml_row_size(GGML_TYPE_Q8_0, QK8_0);
+                from_float(src, q, (b1 - b0) * QK8_0);
+                ggml_q8_0_vnni_comp(q, waux + ir * nba1 + aux_row_bytes(b0 * QK8_0), (b1 - b0) * QK8_0);
+            }
+        }
 
         const int64_t nr0     = ne01;
-        int64_t       nchunk0 = MIN((nr0 + 2 * NR - 1) / (2 * NR), (int64_t) nth * 16);
+        const int64_t align   = nr0 < 2 * NR * nth ? NR : 2 * NR;
+        int64_t       nchunk0 = MIN((nr0 + align - 1) / align, (int64_t) nth * 4);
         nchunk0               = MAX(nchunk0, (int64_t) 1);
-        const int64_t dr0     = GGML_PAD((nr0 + nchunk0 - 1) / nchunk0, 2 * NR);
+        const int64_t dr0     = GGML_PAD((nr0 + nchunk0 - 1) / nchunk0, align);
         nchunk0               = (nr0 + dr0 - 1) / dr0;
         const int64_t nc      = nchunk0 * ne12;
 
@@ -5131,38 +5149,16 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
         }
         ggml_barrier(params->threadpool);
 
-        bool    crossed = false;
-        int64_t c       = ith;
-        while (c < nq + nc) {
-            if (c < nq) {
-                const int64_t r1 = MIN((c + 1) * qchunk, nrows1);
-                for (int64_t ir = c * qchunk; ir < r1; ir++) {
-                    const int64_t i12 = ir / ne11;
-                    const int64_t i11 = ir - i12 * ne11;
-                    const float * src = (const float *) ((const char *) src1->data + i11 * nb11 + i12 * nb12);
-                    from_float(src, wdata + ir * nbw1, ne10);
-                    ggml_q8_0_vnni_comp(wdata + ir * nbw1, waux + ir * nba1, ne10);
-                }
-            } else {
-                if (!crossed) {
-                    ggml_barrier(params->threadpool);
-                    crossed = true;
-                }
-                const int64_t cc  = c - nq;
-                const int64_t c0  = cc % nchunk0;
-                const int64_t i12 = cc / nchunk0;
-                const int64_t s0  = c0 * dr0;
-                const int64_t e0  = MIN(s0 + dr0, nr0);
-                if (s0 < e0) {
-                    gemm_vnni<TYPE, NR>((int) ne00, (float *) ((char *) dst->data + i12 * nb2) + s0, nb1 / nb0,
-                                        (const char *) src0->data + s0 * nb01, wdata + i12 * ne11 * nbw1,
-                                        waux + i12 * ne11 * nba1, (int) ne11, (int) (e0 - s0));
-                }
+        for (int64_t c = ith; c < nc; c = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+            const int64_t c0  = c % nchunk0;
+            const int64_t i12 = c / nchunk0;
+            const int64_t s0  = c0 * dr0;
+            const int64_t e0  = MIN(s0 + dr0, nr0);
+            if (s0 < e0) {
+                gemm_vnni<TYPE, NR>((int) ne00, (float *) ((char *) dst->data + i12 * nb2) + s0, nb1 / nb0,
+                                    (const char *) src0->data + s0 * nb01, wdata + i12 * ne11 * nbw1,
+                                    waux + i12 * ne11 * nba1, (int) ne11, (int) (e0 - s0));
             }
-            c = ggml_threadpool_chunk_add(params->threadpool, 1);
-        }
-        if (!crossed) {
-            ggml_barrier(params->threadpool);
         }
     }
 };
