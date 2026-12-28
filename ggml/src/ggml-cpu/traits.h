@@ -38,6 +38,8 @@ enum ggml_cpu_try_bits {
     GGML_CPU_TRY_STATIC      = 32, // MUL_MAT: a fixed range of rows per thread, no chunk counter
     GGML_CPU_TRY_UP_GATE     = 64, // MUL_MAT + MUL_MAT + GEGLU in one pass (needs PAIR and STATIC)
     GGML_CPU_TRY_LORA        = 128, // MUL_MAT with its LoRA adapter (A, B, SCALE, ADD) in one pass (needs PAIR and STATIC)
+    GGML_CPU_TRY_QUEUE       = 256, // MUL_MAT with many rows: ranges from the chunk counter instead of the fixed ones
+    GGML_CPU_TRY_FA_QT       = 512, // flash attention of many rows: transpose the Q tile once, not every K tile
 };
 int ggml_cpu_try(void);
 bool ggml_cpu_extra_work_size(int n_threads, const struct ggml_tensor * op, size_t * size);

@@ -5126,36 +5126,127 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
         return res;
     }
 
+#    if defined(__AVX512F__)
+    static void lora_transpose_16x16(__m512 * m) {
+        __m512 t[16];
+        for (int i = 0; i < 16; i += 2) {
+            t[i]     = _mm512_unpacklo_ps(m[i], m[i + 1]);
+            t[i + 1] = _mm512_unpackhi_ps(m[i], m[i + 1]);
+        }
+        for (int i = 0; i < 16; i += 4) {
+            const __m512d a = _mm512_castps_pd(t[i]), b = _mm512_castps_pd(t[i + 1]), c = _mm512_castps_pd(t[i + 2]), d = _mm512_castps_pd(t[i + 3]);
+            m[i]     = _mm512_castpd_ps(_mm512_unpacklo_pd(a, c));
+            m[i + 1] = _mm512_castpd_ps(_mm512_unpackhi_pd(a, c));
+            m[i + 2] = _mm512_castpd_ps(_mm512_unpacklo_pd(b, d));
+            m[i + 3] = _mm512_castpd_ps(_mm512_unpackhi_pd(b, d));
+        }
+        for (int i = 0; i < 4; i++) {
+            const __m512 a = _mm512_shuffle_f32x4(m[i],     m[i + 4],  0x88);
+            const __m512 b = _mm512_shuffle_f32x4(m[i],     m[i + 4],  0xdd);
+            const __m512 c = _mm512_shuffle_f32x4(m[i + 8], m[i + 12], 0x88);
+            const __m512 d = _mm512_shuffle_f32x4(m[i + 8], m[i + 12], 0xdd);
+            t[i]      = _mm512_shuffle_f32x4(a, c, 0x88);
+            t[i + 4]  = _mm512_shuffle_f32x4(b, d, 0x88);
+            t[i + 8]  = _mm512_shuffle_f32x4(a, c, 0xdd);
+            t[i + 12] = _mm512_shuffle_f32x4(b, d, 0xdd);
+        }
+        for (int i = 0; i < 16; i++) {
+            m[i] = t[i];
+        }
+    }
+#    endif
+
     // dst[s0, e0) = result of the op + scale * B * ax
-    static void lora_range(const ggml_cpu_mul_mat_group & group, int i, int64_t s0, int64_t e0, int64_t i12, const float * ax) {
+    static void lora_range(const ggml_cpu_mul_mat_group & group, int i, int64_t s0, int64_t e0, int64_t r0, int64_t r1, int64_t i12, const float * ax) {
         const ggml_tensor * op   = group.ops[i];
         const ggml_tensor * dst  = group.dst[i];
         const ggml_tensor * b    = group.lora_b[i];
         const int64_t       rank = b->ne[0];
         const int64_t       ne11 = op->ne[1];
-        for (int64_t i11 = 0; i11 < ne11; i11++) {
-            float *       y = (float *) ((char *) dst->data + i11 * dst->nb[1] + i12 * dst->nb[2]);
-            const float * t = ax + (i12 * ne11 + i11) * GGML_CPU_LORA_MAX_RANK;
-            for (int64_t s = s0; s < e0; s++) {
-                y[s] += group.lora_scale[i] * lora_dot((const ggml_fp16_t *) ((const char *) b->data + s * b->nb[1]), t, rank);
+        const float   scale = group.lora_scale[i];
+        const auto    row_t = [&](int64_t i11) { return ax + (i12 * ne11 + i11) * GGML_CPU_LORA_MAX_RANK; };
+        const auto    row_y = [&](int64_t i11) { return (float *) ((char *) dst->data + i11 * dst->nb[1] + i12 * dst->nb[2]); };
+
+        int64_t s = s0;
+#    if defined(__AVX512F__)
+        // 16 results at a time: turn the 16 rows of B into one vector per rank, use them for all rows of x
+        constexpr int64_t max_rank = 64;
+        for (; rank <= max_rank && s + 16 <= e0; s += 16) {
+            alignas(64) float cols[max_rank][16];
+            for (int64_t k0 = 0; k0 < rank; k0 += 16) {
+                const int64_t   nk   = MIN(rank - k0, (int64_t) 16);
+                const __mmask16 mask = (__mmask16) ((1u << nk) - 1);
+                __m512 m[16];
+                for (int j = 0; j < 16; j++) {
+                    const ggml_fp16_t * br = (const ggml_fp16_t *) ((const char *) b->data + (s + j) * b->nb[1]) + k0;
+                    if (nk == 16) {
+                        m[j] = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) br));
+                    } else {
+                        ggml_fp16_t tmp[16] = {};
+                        memcpy(tmp, br, nk * sizeof(ggml_fp16_t));
+                        m[j] = _mm512_maskz_cvtph_ps(mask, _mm256_loadu_si256((const __m256i *) tmp));
+                    }
+                }
+                lora_transpose_16x16(m);
+                for (int64_t k = 0; k < nk; k++) {
+                    _mm512_store_ps(cols[k0 + k], m[k]);
+                }
+            }
+            const __m512 vscale = _mm512_set1_ps(scale);
+            for (int64_t i11 = r0; i11 < r1;) {
+                const int nr = (int) MIN(r1 - i11, (int64_t) 4);
+                const float * t[4];
+                __m512 sum[4];
+                for (int j = 0; j < nr; j++) {
+                    t[j]   = row_t(i11 + j);
+                    sum[j] = _mm512_setzero_ps();
+                }
+                if (nr == 4) {
+                    for (int64_t k = 0; k < rank; k++) {
+                        const __m512 c = _mm512_load_ps(cols[k]);
+                        sum[0] = _mm512_fmadd_ps(c, _mm512_set1_ps(t[0][k]), sum[0]);
+                        sum[1] = _mm512_fmadd_ps(c, _mm512_set1_ps(t[1][k]), sum[1]);
+                        sum[2] = _mm512_fmadd_ps(c, _mm512_set1_ps(t[2][k]), sum[2]);
+                        sum[3] = _mm512_fmadd_ps(c, _mm512_set1_ps(t[3][k]), sum[3]);
+                    }
+                } else {
+                    for (int64_t k = 0; k < rank; k++) {
+                        for (int j = 0; j < nr; j++) {
+                            sum[j] = _mm512_fmadd_ps(_mm512_load_ps(cols[k]), _mm512_set1_ps(t[j][k]), sum[j]);
+                        }
+                    }
+                }
+                for (int j = 0; j < nr; j++) {
+                    float * y = row_y(i11 + j) + s;
+                    _mm512_storeu_ps(y, _mm512_fmadd_ps(sum[j], vscale, _mm512_loadu_ps(y)));
+                }
+                i11 += nr;
+            }
+        }
+#    endif
+        for (int64_t i11 = r0; i11 < r1; i11++) {
+            float *       y = row_y(i11);
+            const float * t = row_t(i11);
+            for (int64_t is = s; is < e0; is++) {
+                y[is] += scale * lora_dot((const ggml_fp16_t *) ((const char *) b->data + is * b->nb[1]), t, rank);
             }
         }
     }
 
-    static void group_range(const ggml_cpu_mul_mat_group & group, int i, int64_t s0, int64_t e0, int64_t i12,
+    static void group_range(const ggml_cpu_mul_mat_group & group, int i, int64_t s0, int64_t e0, int64_t r0, int64_t r1, int64_t i12,
                             const char * wdata, const char * waux, size_t nbw1, size_t nba1, const float * wlora, int64_t nrows1) {
-        gemm_range(group.ops[i], group.dst[i], s0, e0, i12, wdata, waux, nbw1, nba1);
+        gemm_range(group.ops[i], group.dst[i], s0, e0, r0, r1, i12, wdata, waux, nbw1, nba1);
         if (group.lora_a[i]) {
-            lora_range(group, i, s0, e0, i12, wlora + i * nrows1 * GGML_CPU_LORA_MAX_RANK);
+            lora_range(group, i, s0, e0, r0, r1, i12, wlora + i * nrows1 * GGML_CPU_LORA_MAX_RANK);
         }
     }
 
-    static void gemm_range(const ggml_tensor * op, const ggml_tensor * dst, int64_t s0, int64_t e0, int64_t i12, const char * wdata, const char * waux, size_t nbw1, size_t nba1) {
+    static void gemm_range(const ggml_tensor * op, const ggml_tensor * dst, int64_t s0, int64_t e0, int64_t r0, int64_t r1, int64_t i12, const char * wdata, const char * waux, size_t nbw1, size_t nba1) {
         const ggml_tensor * src0 = op->src[0];
         const int64_t       ne11 = op->src[1]->ne[1];
-        gemm_vnni<TYPE, NR>((int) src0->ne[0], (float *) ((char *) dst->data + i12 * dst->nb[2]) + s0, dst->nb[1] / sizeof(float),
-                            (const char *) src0->data + s0 * src0->nb[1], wdata + i12 * ne11 * nbw1, waux + i12 * ne11 * nba1,
-                            (int) ne11, (int) (e0 - s0));
+        gemm_vnni<TYPE, NR>((int) src0->ne[0], (float *) ((char *) dst->data + r0 * dst->nb[1] + i12 * dst->nb[2]) + s0, dst->nb[1] / sizeof(float),
+                            (const char *) src0->data + s0 * src0->nb[1], wdata + (i12 * ne11 + r0) * nbw1, waux + (i12 * ne11 + r0) * nba1,
+                            (int) (r1 - r0), (int) (e0 - s0));
     }
 
     // the original version
@@ -5320,29 +5411,39 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
         }
 
         if (ggml_cpu_try() & GGML_CPU_TRY_STATIC) {
+            // A few rows: a fixed range of panels per thread. Many rows: the threads take smaller ranges from the queue,
+            // there a slow thread costs more than the shared counter.
+            const bool    queue   = nrows1 >= 32 && nth > 1 && (ggml_cpu_try() & GGML_CPU_TRY_QUEUE);
+            const int64_t np      = ne01 / NR;
+            // the weights of a range and a block of rows stay in the L2 cache
+            const int64_t rblock  = queue ? 64 : MAX(ne11, (int64_t) 1);
+            const int64_t nranges = queue ? MIN(MAX(np / 2, (int64_t) 1), MAX((int64_t) nth * 8, ne01 / (glu ? 192 : 384))) : nth;
+
+            if (queue && ith == 0) {
+                ggml_threadpool_chunk_set(params->threadpool, nth);
+            }
             ggml_barrier(params->threadpool);
 
-            // a fixed range of panels per thread, in steps that keep the results in the L2 cache for the GEGLU
-            const int64_t np   = ne01 / NR;
-            const int64_t s0   = np * ith / nth * NR;
-            const int64_t e0   = np * (ith + 1) / nth * NR;
-            const int64_t step = glu ? MAX((int64_t) 32768 / MAX(ne11, (int64_t) 1) / NR, (int64_t) 2) * NR : ne01;
-            for (int64_t i12 = 0; i12 < ne12; i12++) {
-                if (!glu) {
-                    for (int i = 0; i < n_ops && s0 < e0; i++) {
-                        group_range(group, i, s0, e0, i12, wdata, waux, nbw1, nba1, wlora, nrows1);
-                    }
-                    continue;
-                }
-                for (int64_t s = s0; s < e0; s += step) {
-                    const int64_t e = MIN(s + step, e0);
-                    group_range(group, 0, s, e, i12, wdata, waux, nbw1, nba1, wlora, nrows1);
-                    group_range(group, 1, s, e, i12, wdata, waux, nbw1, nba1, wlora, nrows1);
-                    for (int64_t i11 = 0; i11 < ne11; i11++) {
-                        const size_t off = i11 * nb1 + i12 * nb2 + s * sizeof(float);
-                        ggml_vec_geglu_f32((int) (e - s), (float *) ((char *) glu->data + off),
-                                           (const float *) ((const char *) glu->src[0]->data + off),
-                                           (const float *) ((const char *) glu->src[1]->data + off));
+            // in steps that keep the results in the L2 cache for the GEGLU
+            const int64_t step = glu && !queue ? MAX((int64_t) 32768 / MAX(ne11, (int64_t) 1) / NR, (int64_t) 2) * NR : ne01;
+            for (int64_t ic = ith; ic < nranges; ic = queue ? ggml_threadpool_chunk_add(params->threadpool, 1) : nranges) {
+                const int64_t s0 = np * ic / nranges * NR;
+                const int64_t e0 = np * (ic + 1) / nranges * NR;
+                for (int64_t i12 = 0; i12 < ne12; i12++) {
+                    for (int64_t r0 = 0; r0 < ne11; r0 += rblock) {
+                        const int64_t r1 = MIN(r0 + rblock, ne11);
+                        for (int64_t s = s0; s < e0; s += step) {
+                            const int64_t e = MIN(s + step, e0);
+                            for (int i = 0; i < n_ops; i++) {
+                                group_range(group, i, s, e, r0, r1, i12, wdata, waux, nbw1, nba1, wlora, nrows1);
+                            }
+                            for (int64_t i11 = r0; glu && i11 < r1; i11++) {
+                                const size_t off = i11 * nb1 + i12 * nb2 + s * sizeof(float);
+                                ggml_vec_geglu_f32((int) (e - s), (float *) ((char *) glu->data + off),
+                                                   (const float *) ((const char *) glu->src[0]->data + off),
+                                                   (const float *) ((const char *) glu->src[1]->data + off));
+                            }
+                        }
                     }
                 }
             }

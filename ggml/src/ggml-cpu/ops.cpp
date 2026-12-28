@@ -9415,7 +9415,9 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         const int iv3 = iq3 / rv3;
         const int iv2 = iq2 / rv2;
 
-        if constexpr (split_kv) {
+        const bool kv_is_float = (k_type == GGML_TYPE_F32 || k_type == GGML_TYPE_F16) && (v_type == GGML_TYPE_F32 || v_type == GGML_TYPE_F16);
+
+        if (split_kv || (kv_is_float && (ggml_cpu_try() & GGML_CPU_TRY_FA_QT))) {
             // transpose Q once instead of K for each KV tile: KQ[kv][q] = K[kv] * Q^T, softmax runs down the columns
             float * QT = (float *)Q_q; // [DK][tile_rows]
             for (int tq = 0; tq < tile_rows; tq++) {
