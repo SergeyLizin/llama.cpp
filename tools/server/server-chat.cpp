@@ -14,7 +14,8 @@ json server_chat_convert_responses_tools(const json & tools) {
         const std::string type = json_value(resp_tool, "type", std::string());
         if (type != "function") {
             // Non-function Responses tools have no Chat Completions equivalent.
-            SRV_WRN("unsupported Responses tool type '%s' skipped\n", type.c_str());
+            SRV_WRN("%s", "unsupported Responses tool type skipped\n");
+            SRV_DBG("unsupported Responses tool type '%s' skipped\n", type.c_str());
             continue;
         }
         resp_tool.erase("type");
@@ -384,7 +385,8 @@ static void normalize_anthropic_billing_header(std::string & system_text) {
             system_text[index_replace + i] = 'f';
         }
     } else {
-        LOG_ERR("anthropic string not as expected: %s", system_text.c_str());
+        LOG_ERR("%s", "anthropic string not as expected\n");
+        LOG_DBG("anthropic string not as expected: %s\n", system_text.c_str());
     }
 }
 

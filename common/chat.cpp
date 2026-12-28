@@ -286,7 +286,8 @@ std::vector<common_chat_msg_diff> common_chat_msg_diff::compute_diffs(const comm
             // Check if one is a prefix of the other (for incremental parsing where names grow or shrink)
             bool is_prefix = (newf.name.rfind(pref.name, 0) == 0);
             if (!is_prefix) {
-                LOG_ERR("Tool call mismatch: prev='%s' new='%s'\n", pref.name.c_str(), newf.name.c_str());
+                LOG_ERR("%s", "Tool call mismatch\n");
+                LOG_DBG("Tool call mismatch: prev='%s' new='%s'\n", pref.name.c_str(), newf.name.c_str());
                 throw std::runtime_error("Invalid diff: tool call mismatch!");
             }
         }
@@ -2032,7 +2033,8 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
             }
             return msg;
         }
-        LOG_WRN("%s: unparsed %s output: %s\n", __func__, common_chat_format_name(params.format), ctx.input.substr(result.end).c_str());
+        LOG_WRN("%s: unparsed %s output (%zu bytes)\n", __func__, common_chat_format_name(params.format), ctx.input.size() - result.end);
+        LOG_DBG("%s: unparsed %s output: %s\n", __func__, common_chat_format_name(params.format), ctx.input.substr(result.end).c_str());
         LOG_DBG("%s: full %s output triggering error:\n=== BEGIN ===\n%s\n=== END ===\n", __func__, common_chat_format_name(params.format), ctx.input.c_str());
         throw std::runtime_error(std::string("The model produced output that does not match the expected ") + common_chat_format_name(params.format) + " format");
     }
