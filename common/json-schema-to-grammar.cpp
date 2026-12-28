@@ -1,5 +1,6 @@
 #include "json-schema-to-grammar.h"
 #include "common.h"
+#include "log.h"
 #include "trie.h"
 #include "unicode.h"
 
@@ -1049,7 +1050,9 @@ public:
             throw std::invalid_argument("JSON schema conversion failed:\n" + string_join(_errors, "\n"));
         }
         if (!_warnings.empty()) {
-            fprintf(stderr, "WARNING: JSON schema conversion was incomplete: %s\n", string_join(_warnings, "; ").c_str());
+            // the warnings quote the schema, which can come from a request
+            LOG_WRN("JSON schema conversion was incomplete: %zu warning(s)\n", _warnings.size());
+            LOG_DBG("JSON schema conversion was incomplete: %s\n", string_join(_warnings, "; ").c_str());
         }
     }
 

@@ -7,8 +7,11 @@
 #include "ggml.h"
 #include "unary-ops.h"
 #include "vec.h"
+#include "traits.h"
 
 #include <algorithm>
+#include <numeric>
+#include <vector>
 #include <cfloat>
 #include <cmath>
 
@@ -3274,12 +3277,17 @@ static void ggml_compute_forward_geglu_f32(
 
     const int32_t swapped = ggml_get_op_params_i32(dst, 1);
 
-    // rows per thread
-    const int dr = (nr + nth - 1)/nth;
+    // with fewer rows than threads (small batches) split the columns, otherwise the rows
+    const bool split_cols = nr < nth;
 
-    // row range for this thread
-    const int ir0 = dr*ith;
+    const int dr = split_cols ? nr : (nr + nth - 1)/nth;
+    const int dc = split_cols ? GGML_PAD((nc + nth - 1)/nth, 16) : nc;
+
+    // row and column range for this thread
+    const int ir0 = split_cols ? 0 : dr*ith;
     const int ir1 = MIN(ir0 + dr, nr);
+    const int ic0 = split_cols ? MIN(dc*ith, nc) : 0;
+    const int ic1 = MIN(ic0 + dc, nc);
 
     for (int i1 = ir0; i1 < ir1; i1++) {
         float * src0_p = (float *) (src0_d + i1*src0_o);
@@ -3290,10 +3298,10 @@ static void ggml_compute_forward_geglu_f32(
             src1_p += swapped ? 0 : nc;
         }
 
-        ggml_vec_geglu_f32(nc, (float *) ((char *) dst->data + i1*(dst->nb[1])), src0_p, src1_p);
+        ggml_vec_geglu_f32(ic1 - ic0, (float *) ((char *) dst->data + i1*(dst->nb[1])) + ic0, src0_p + ic0, src1_p + ic0);
 
 #ifndef NDEBUG
-        for (int k = 0; k < nc; k++) {
+        for (int k = ic0; k < ic1; k++) {
             const float x = ((float *) ((char *) dst->data + i1*( dst->nb[1])))[k];
             GGML_UNUSED(x);
             assert(!isnan(x));
@@ -8926,6 +8934,42 @@ static void ggml_compute_forward_top_k_f32(
 
     int32_t * tmp = (int32_t *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32) * ith;
 
+    // a single long row (sampling from the logits): every thread selects the top k of its own columns, thread 0 merges them
+    if (nr == 1 && nth > 1 && ne00 >= 16384 && top_k <= 256) {
+        const float * src_data = (const float *) src0->data;
+
+        const auto first = [&](int64_t t) { return ne00*t/nth; };
+
+        const int64_t j0 = first(ith);
+        const int64_t j1 = first(ith + 1);
+
+        std::iota(tmp, tmp + (j1 - j0), (int32_t) j0);
+        std::partial_sort(tmp, tmp + MIN((int64_t) top_k, j1 - j0), tmp + (j1 - j0), cmp_top_k{src_data});
+
+        ggml_barrier(params->threadpool);
+
+        if (ith == 0) {
+            // the other threads are done with their buffers, only the first top_k of each one are read
+            std::vector<int32_t> cand;
+            cand.reserve((size_t) top_k*nth);
+            for (int t = 0; t < nth; t++) {
+                const int32_t * tmp_t = (const int32_t *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32)*t;
+                cand.insert(cand.end(), tmp_t, tmp_t + MIN((int64_t) top_k, first(t + 1) - first(t)));
+            }
+
+            std::partial_sort(cand.begin(), cand.begin() + top_k, cand.end(), cmp_top_k{src_data});
+
+            int32_t * dst_data = (int32_t *) dst->data;
+            std::copy(cand.begin(), cand.begin() + top_k, dst_data);
+
+            // emphasize that the order is not important
+            if (top_k > 1) {
+                std::swap(dst_data[0], dst_data[1]);
+            }
+        }
+        return;
+    }
+
     for (int64_t i = ith; i < nr; i += nth) {
         const float * src_data = (float *)((char *) src0->data + i*nb01);
 
@@ -9371,7 +9415,9 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         const int iv3 = iq3 / rv3;
         const int iv2 = iq2 / rv2;
 
-        if constexpr (split_kv) {
+        const bool kv_is_float = (k_type == GGML_TYPE_F32 || k_type == GGML_TYPE_F16) && (v_type == GGML_TYPE_F32 || v_type == GGML_TYPE_F16);
+
+        if (split_kv || kv_is_float) {
             // transpose Q once instead of K for each KV tile: KQ[kv][q] = K[kv] * Q^T, softmax runs down the columns
             float * QT = (float *)Q_q; // [DK][tile_rows]
             for (int tq = 0; tq < tile_rows; tq++) {
@@ -9766,25 +9812,36 @@ bool ggml_flash_attn_ext_can_split_kv(const ggml_tensor * dst) {
 
 // KV range [ic_start, ic_end) of thread ith when the threads split the KV cells.
 // Each range holds the same number of KV tiles with a visible cell, so a sliding window in a large cache is not left to one thread.
+
+// KV range [ic_start, ic_end) of thread ith when the threads split the KV cells.
+// Each range holds the same number of KV blocks with a visible cell and starts and ends with one, so a sliding window
+// in a large cache is not left to one thread and no thread walks the masked cells around it.
+// The blocks are smaller than a KV tile: a window of 512 cells has only 8 tiles, not enough for more than 8 threads.
 static void ggml_flash_attn_ext_kv_range(const ggml_tensor * mask, int64_t n_rows, int64_t n_kv, int ith, int nth,
         int64_t & ic_start, int64_t & ic_end) {
-    static constexpr int64_t KV_TILE_SZ = ggml_fa_tile_config::KV;
+    static constexpr int64_t KV_BLOCK_SZ = ggml_fa_tile_config::KV/4;
 
-    const int64_t n_tiles = (n_kv + KV_TILE_SZ - 1)/KV_TILE_SZ;
+    const int64_t n_blocks = (n_kv + KV_BLOCK_SZ - 1)/KV_BLOCK_SZ;
 
-    // is tile t visible to any row of the mask
+    // is block t visible to any row of the mask
     auto visible = [&](int64_t t) -> bool {
         if (!mask) {
             return true;
         }
-        const int64_t i0 = t*KV_TILE_SZ;
-        const int64_t n  = std::min(KV_TILE_SZ, n_kv - i0);
+        const int64_t i0 = t*KV_BLOCK_SZ;
+        const int64_t n  = std::min(KV_BLOCK_SZ, n_kv - i0);
         for (int64_t i2 = 0; i2 < mask->ne[2]; i2++) {
             for (int64_t i1 = 0; i1 < n_rows; i1++) {
                 const uint16_t * mp = (const uint16_t *) ((const char *) mask->data + i1*mask->nb[1] + i2*mask->nb[2]) + i0;
                 uint16_t any = 0;
-                for (int64_t i = 0; i < n; i++) {
-                    any |= mp[i] ^ 0xfc00; // -INFINITY
+                if (n == KV_BLOCK_SZ) {
+                    for (int64_t i = 0; i < KV_BLOCK_SZ; i++) { // constant size, vectorized
+                        any |= mp[i] ^ 0xfc00; // -INFINITY
+                    }
+                } else {
+                    for (int64_t i = 0; i < n; i++) {
+                        any |= mp[i] ^ 0xfc00;
+                    }
                 }
                 if (any) {
                     return true;
@@ -9795,33 +9852,27 @@ static void ggml_flash_attn_ext_kv_range(const ggml_tensor * mask, int64_t n_row
     };
 
     int64_t n_vis = 0;
-    for (int64_t t = 0; t < n_tiles; t++) {
+    for (int64_t t = 0; t < n_blocks; t++) {
         n_vis += visible(t);
     }
 
-    // thread ith starts at visible tile number ith*n_vis/nth
+    // thread ith gets the visible blocks [v_start, v_end)
     const int64_t v_start = ith*n_vis/nth;
     const int64_t v_end   = (ith + 1)*n_vis/nth;
 
-    ic_start = ith == 0 ? 0 : n_kv;
-    ic_end   = ith == nth - 1 ? n_kv : 0;
+    ic_start = 0;
+    ic_end   = 0;
 
     int64_t v = 0;
-    for (int64_t t = 0; t < n_tiles; t++) {
+    for (int64_t t = 0; t < n_blocks && v < v_end && v_start < v_end; t++) {
         if (!visible(t)) {
             continue;
         }
-        if (v == v_start && ith > 0) {
-            ic_start = t*KV_TILE_SZ;
-        }
-        if (v == v_end && ith < nth - 1) {
-            ic_end = t*KV_TILE_SZ;
-            break;
+        if (v == v_start) {
+            ic_start = t*KV_BLOCK_SZ;
         }
         v++;
-    }
-    if (v_start == v_end) {
-        ic_end = ic_start; // no visible tiles for this thread
+        ic_end = std::min((t + 1)*KV_BLOCK_SZ, n_kv);
     }
 }
 
