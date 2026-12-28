@@ -320,7 +320,8 @@ struct common_sampler * common_sampler_init(
                 LOG_DBG("%s: grammar accepted prefill token (%d)\n", __func__, token);
             }
         } catch (std::exception &e) {
-            LOG_ERR("%s: error initializing grammar sampler for grammar:\n%s\n\nGeneration prompt:\n'%s'\n", __func__,
+            LOG_ERR("%s: error initializing grammar sampler\n", __func__);
+            LOG_DBG("%s: error initializing grammar sampler for grammar:\n%s\n\nGeneration prompt:\n'%s'\n", __func__,
                 common_grammar_value(params.grammar).c_str(), params.generation_prompt.c_str());
             throw e;
         }
