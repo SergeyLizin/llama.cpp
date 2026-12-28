@@ -8,6 +8,7 @@
 #include "ggml-cpu-impl.h"
 #include "simd-mappings.h"
 #include "traits.h"
+#include "vec.h"
 
 #include "arch-fallback.h"
 
@@ -5071,16 +5072,20 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
         if (op->op != GGML_OP_MUL_MAT) {
             return false;
         }
-        forward_mul_mat(params, &op, 1);
+        if (ggml_cpu_try() & (GGML_CPU_TRY_SPLIT_QUANT | GGML_CPU_TRY_STATIC)) {
+            forward_mul_mat(params, &op, 1, nullptr);
+        } else {
+            forward_mul_mat_queue(params, op);
+        }
         return true;
     }
 
-    bool compute_forward_mul_mat_pair(struct ggml_compute_params * params, struct ggml_tensor * op0, struct ggml_tensor * op1) override {
+    bool compute_forward_mul_mat_pair(struct ggml_compute_params * params, struct ggml_tensor * op0, struct ggml_tensor * op1, struct ggml_tensor * glu) override {
         if (op0->op != GGML_OP_MUL_MAT || op1->op != GGML_OP_MUL_MAT) {
             return false;
         }
         ggml_tensor * ops[2] = { op0, op1 };
-        forward_mul_mat(params, ops, 2);
+        forward_mul_mat(params, ops, 2, glu);
         return true;
     }
 
@@ -5093,8 +5098,99 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
         }
     }
 
-    // the ops have the same src[1] and src[0] of the same shape
-    void forward_mul_mat(ggml_compute_params * params, ggml_tensor ** ops, int n_ops) {
+    static void gemm_range(const ggml_tensor * op, int64_t s0, int64_t e0, int64_t i12, const char * wdata, const char * waux, size_t nbw1, size_t nba1) {
+        const ggml_tensor * src0 = op->src[0];
+        const int64_t       ne11 = op->src[1]->ne[1];
+        gemm_vnni<TYPE, NR>((int) src0->ne[0], (float *) ((char *) op->data + i12 * op->nb[2]) + s0, op->nb[1] / sizeof(float),
+                            (const char *) src0->data + s0 * src0->nb[1], wdata + i12 * ne11 * nbw1, waux + i12 * ne11 * nba1,
+                            (int) ne11, (int) (e0 - s0));
+    }
+
+    // the original version
+    void forward_mul_mat_queue(ggml_compute_params * params, ggml_tensor * op) {
+        const ggml_tensor * src0 = op->src[0];
+        const ggml_tensor * src1 = op->src[1];
+        ggml_tensor *       dst  = op;
+
+        GGML_TENSOR_BINARY_OP_LOCALS
+
+        const int ith = params->ith;
+        const int nth = params->nth;
+
+        GGML_ASSERT(ne0 == ne01);
+        GGML_ASSERT(ne1 == ne11);
+        GGML_ASSERT(ne2 == ne12);
+        GGML_ASSERT(ne3 == ne13);
+        GGML_ASSERT(nb0 == sizeof(float));
+        GGML_ASSERT(ne03 == 1 && ne13 == 1 && ne3 == 1);
+        GGML_ASSERT(src1->type == GGML_TYPE_F32);
+        GGML_ASSERT(ggml_n_dims(src0) == 2);
+        GGML_ASSERT(ne00 % QK8_0 == 0 && ne01 % NR == 0);  // QK4_0 == QK8_0
+
+        const size_t  nbw1   = ggml_row_size(GGML_TYPE_Q8_0, ne10);
+        const size_t  nba1   = aux_row_bytes(ne10);
+        const int64_t nrows1 = ne11 * ne12;
+
+        char * wdata = (char *) params->wdata;
+        char * waux  = (char *) GGML_PAD((uintptr_t) (wdata + nrows1 * nbw1), 64);
+        GGML_ASSERT(waux + nrows1 * nba1 <= wdata + params->wsize);
+
+        const ggml_from_float_t from_float = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
+
+        // Both phases go through the threadpool chunk counter: [0, nq) are 8-row activation quantization
+        // chunks, [nq, nq + nc) are output-column chunks; a thread crosses the barrier exactly once.
+        const int64_t qchunk = 8;
+        const int64_t nq     = (nrows1 + qchunk - 1) / qchunk;
+
+        const int64_t nr0     = ne01;
+        int64_t       nchunk0 = MIN((nr0 + 2 * NR - 1) / (2 * NR), (int64_t) nth * 16);
+        nchunk0               = MAX(nchunk0, (int64_t) 1);
+        const int64_t dr0     = GGML_PAD((nr0 + nchunk0 - 1) / nchunk0, 2 * NR);
+        nchunk0               = (nr0 + dr0 - 1) / dr0;
+        const int64_t nc      = nchunk0 * ne12;
+
+        if (ith == 0) {
+            ggml_threadpool_chunk_set(params->threadpool, nth);
+        }
+        ggml_barrier(params->threadpool);
+
+        bool    crossed = false;
+        int64_t c       = ith;
+        while (c < nq + nc) {
+            if (c < nq) {
+                const int64_t r1 = MIN((c + 1) * qchunk, nrows1);
+                for (int64_t ir = c * qchunk; ir < r1; ir++) {
+                    const int64_t i12 = ir / ne11;
+                    const int64_t i11 = ir - i12 * ne11;
+                    const float * src = (const float *) ((const char *) src1->data + i11 * nb11 + i12 * nb12);
+                    from_float(src, wdata + ir * nbw1, ne10);
+                    ggml_q8_0_vnni_comp(wdata + ir * nbw1, waux + ir * nba1, ne10);
+                }
+            } else {
+                if (!crossed) {
+                    ggml_barrier(params->threadpool);
+                    crossed = true;
+                }
+                const int64_t cc  = c - nq;
+                const int64_t c0  = cc % nchunk0;
+                const int64_t i12 = cc / nchunk0;
+                const int64_t s0  = c0 * dr0;
+                const int64_t e0  = MIN(s0 + dr0, nr0);
+                if (s0 < e0) {
+                    gemm_vnni<TYPE, NR>((int) ne00, (float *) ((char *) dst->data + i12 * nb2) + s0, nb1 / nb0,
+                                        (const char *) src0->data + s0 * nb01, wdata + i12 * ne11 * nbw1,
+                                        waux + i12 * ne11 * nba1, (int) ne11, (int) (e0 - s0));
+                }
+            }
+            c = ggml_threadpool_chunk_add(params->threadpool, 1);
+        }
+        if (!crossed) {
+            ggml_barrier(params->threadpool);
+        }
+    }
+
+    // the ops have the same src[1] and src[0] of the same shape, glu is the GEGLU of their results
+    void forward_mul_mat(ggml_compute_params * params, ggml_tensor ** ops, int n_ops, ggml_tensor * glu) {
         const ggml_tensor * op   = ops[0];
         const ggml_tensor * src0 = op->src[0];
         const ggml_tensor * src1 = op->src[1];
@@ -5126,7 +5222,7 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
         const ggml_from_float_t from_float = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
 
         // Activations: whole rows per thread, or a range of blocks of every row when there are fewer rows than threads.
-        if (nrows1 >= nth) {
+        if (nrows1 >= nth || !(ggml_cpu_try() & GGML_CPU_TRY_SPLIT_QUANT)) {
             for (int64_t ir = nrows1 * ith / nth; ir < nrows1 * (ith + 1) / nth; ir++) {
                 const int64_t i12 = ir / ne11;
                 const int64_t i11 = ir - i12 * ne11;
@@ -5145,6 +5241,36 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
                 from_float(src, q, (b1 - b0) * QK8_0);
                 ggml_q8_0_vnni_comp(q, waux + ir * nba1 + aux_row_bytes(b0 * QK8_0), (b1 - b0) * QK8_0);
             }
+        }
+
+        if (ggml_cpu_try() & GGML_CPU_TRY_STATIC) {
+            ggml_barrier(params->threadpool);
+
+            // a fixed range of panels per thread, in steps that keep the results in the L2 cache for the GEGLU
+            const int64_t np   = ne01 / NR;
+            const int64_t s0   = np * ith / nth * NR;
+            const int64_t e0   = np * (ith + 1) / nth * NR;
+            const int64_t step = glu ? MAX((int64_t) 32768 / MAX(ne11, (int64_t) 1) / NR, (int64_t) 2) * NR : ne01;
+            for (int64_t i12 = 0; i12 < ne12; i12++) {
+                if (!glu) {
+                    for (int i = 0; i < n_ops && s0 < e0; i++) {
+                        gemm_range(ops[i], s0, e0, i12, wdata, waux, nbw1, nba1);
+                    }
+                    continue;
+                }
+                for (int64_t s = s0; s < e0; s += step) {
+                    const int64_t e = MIN(s + step, e0);
+                    gemm_range(ops[0], s, e, i12, wdata, waux, nbw1, nba1);
+                    gemm_range(ops[1], s, e, i12, wdata, waux, nbw1, nba1);
+                    for (int64_t i11 = 0; i11 < ne11; i11++) {
+                        const size_t off = i11 * nb1 + i12 * nb2 + s * sizeof(float);
+                        ggml_vec_geglu_f32((int) (e - s), (float *) ((char *) glu->data + off),
+                                           (const float *) ((const char *) glu->src[0]->data + off),
+                                           (const float *) ((const char *) glu->src[1]->data + off));
+                    }
+                }
+            }
+            return;
         }
 
         const int64_t nr0     = ne01;

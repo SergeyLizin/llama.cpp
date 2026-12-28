@@ -3302,15 +3302,34 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
-    if (node->op == GGML_OP_MUL_MAT && node_n + 1 < cgraph->n_nodes) {
+    if (node->op == GGML_OP_MUL_MAT && node_n + 1 < cgraph->n_nodes && (ggml_cpu_try() & GGML_CPU_TRY_PAIR)) {
         // two MUL_MATs of the same input (e.g. the up and gate projections of a GLU): convert the input once
         struct ggml_tensor * next = cgraph->nodes[node_n + 1];
         if (next->op == GGML_OP_MUL_MAT && (next->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
             next->src[1]       == node->src[1]       &&
             next->src[0]->type == node->src[0]->type &&
-            ggml_are_same_shape(next->src[0], node->src[0]) &&
-            ggml_cpu_extra_compute_forward_mul_mat_pair(params, node, next)) {
-            return 1;
+            ggml_are_same_shape(next->src[0], node->src[0])) {
+            struct ggml_tensor * glu = NULL;
+            if ((ggml_cpu_try() & GGML_CPU_TRY_STATIC) && (ggml_cpu_try() & GGML_CPU_TRY_UP_GATE) && node_n + 2 < cgraph->n_nodes) {
+                struct ggml_tensor * t = cgraph->nodes[node_n + 2];
+                if (t->op == GGML_OP_GLU && ggml_get_glu_op(t) == GGML_GLU_OP_GEGLU && (t->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                    t->type == GGML_TYPE_F32 && ggml_are_same_shape(t, node) &&
+                    ((t->src[0] == node && t->src[1] == next) || (t->src[0] == next && t->src[1] == node)) &&
+                    ggml_is_contiguous(t) && ggml_is_contiguous(node) && ggml_is_contiguous(next)) {
+                    // the result can be written in place, but not across other columns of the sources
+                    const char * d = (const char *) t->data;
+                    const size_t n = ggml_nbytes(t);
+                    bool ok = true;
+                    for (int i = 0; i < 2; i++) {
+                        const char * s = (const char *) t->src[i]->data;
+                        ok = ok && (d == s || d + n <= s || s + n <= d);
+                    }
+                    glu = ok ? t : NULL;
+                }
+            }
+            if (ggml_cpu_extra_compute_forward_mul_mat_pair(params, node, next, glu)) {
+                return glu ? 2 : 1;
+            }
         }
     }
 

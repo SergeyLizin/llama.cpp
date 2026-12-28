@@ -7,6 +7,7 @@
 #include "ggml.h"
 #include "unary-ops.h"
 #include "vec.h"
+#include "traits.h"
 
 #include <algorithm>
 #include <numeric>
@@ -3277,7 +3278,7 @@ static void ggml_compute_forward_geglu_f32(
     const int32_t swapped = ggml_get_op_params_i32(dst, 1);
 
     // with fewer rows than threads (small batches) split the columns, otherwise the rows
-    const bool split_cols = nr < nth;
+    const bool split_cols = nr < nth && (ggml_cpu_try() & GGML_CPU_TRY_GEGLU);
 
     const int dr = split_cols ? nr : (nr + nth - 1)/nth;
     const int dc = split_cols ? GGML_PAD((nc + nth - 1)/nth, 16) : nc;
@@ -8934,7 +8935,7 @@ static void ggml_compute_forward_top_k_f32(
     int32_t * tmp = (int32_t *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32) * ith;
 
     // a single long row (sampling from the logits): every thread selects the top k of its own columns, thread 0 merges them
-    if (nr == 1 && nth > 1 && ne00 >= 16384 && top_k <= 256) {
+    if (nr == 1 && nth > 1 && ne00 >= 16384 && top_k <= 256 && (ggml_cpu_try() & GGML_CPU_TRY_TOP_K)) {
         const float * src_data = (const float *) src0->data;
 
         const auto first = [&](int64_t t) { return ne00*t/nth; };
@@ -9808,6 +9809,67 @@ bool ggml_flash_attn_ext_can_split_kv(const ggml_tensor * dst) {
 }
 
 // KV range [ic_start, ic_end) of thread ith when the threads split the KV cells.
+// Each range holds the same number of KV tiles with a visible cell, so a sliding window in a large cache is not left to one thread.
+static void ggml_flash_attn_ext_kv_range_tiles(const ggml_tensor * mask, int64_t n_rows, int64_t n_kv, int ith, int nth,
+        int64_t & ic_start, int64_t & ic_end) {
+    static constexpr int64_t KV_TILE_SZ = ggml_fa_tile_config::KV;
+
+    const int64_t n_tiles = (n_kv + KV_TILE_SZ - 1)/KV_TILE_SZ;
+
+    // is tile t visible to any row of the mask
+    auto visible = [&](int64_t t) -> bool {
+        if (!mask) {
+            return true;
+        }
+        const int64_t i0 = t*KV_TILE_SZ;
+        const int64_t n  = std::min(KV_TILE_SZ, n_kv - i0);
+        for (int64_t i2 = 0; i2 < mask->ne[2]; i2++) {
+            for (int64_t i1 = 0; i1 < n_rows; i1++) {
+                const uint16_t * mp = (const uint16_t *) ((const char *) mask->data + i1*mask->nb[1] + i2*mask->nb[2]) + i0;
+                uint16_t any = 0;
+                for (int64_t i = 0; i < n; i++) {
+                    any |= mp[i] ^ 0xfc00; // -INFINITY
+                }
+                if (any) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    int64_t n_vis = 0;
+    for (int64_t t = 0; t < n_tiles; t++) {
+        n_vis += visible(t);
+    }
+
+    // thread ith starts at visible tile number ith*n_vis/nth
+    const int64_t v_start = ith*n_vis/nth;
+    const int64_t v_end   = (ith + 1)*n_vis/nth;
+
+    ic_start = ith == 0 ? 0 : n_kv;
+    ic_end   = ith == nth - 1 ? n_kv : 0;
+
+    int64_t v = 0;
+    for (int64_t t = 0; t < n_tiles; t++) {
+        if (!visible(t)) {
+            continue;
+        }
+        if (v == v_start && ith > 0) {
+            ic_start = t*KV_TILE_SZ;
+        }
+        if (v == v_end && ith < nth - 1) {
+            ic_end = t*KV_TILE_SZ;
+            break;
+        }
+        v++;
+    }
+    if (v_start == v_end) {
+        ic_end = ic_start; // no visible tiles for this thread
+    }
+}
+
+// KV range [ic_start, ic_end) of thread ith when the threads split the KV cells.
 // Each range holds the same number of KV blocks with a visible cell and starts and ends with one, so a sliding window
 // in a large cache is not left to one thread and no thread walks the masked cells around it.
 // The blocks are smaller than a KV tile: a window of 512 cells has only 8 tiles, not enough for more than 8 threads.
@@ -9934,7 +9996,11 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     if (use_split_kv_tiled) {
         int64_t ic_start;
         int64_t ic_end;
-        ggml_flash_attn_ext_kv_range(dst->src[3], neq1, n_kv_cols, ith, nth, ic_start, ic_end);
+        if (ggml_cpu_try() & GGML_CPU_TRY_FA_BLOCKS) {
+            ggml_flash_attn_ext_kv_range(dst->src[3], neq1, n_kv_cols, ith, nth, ic_start, ic_end);
+        } else {
+            ggml_flash_attn_ext_kv_range_tiles(dst->src[3], neq1, n_kv_cols, ith, nth, ic_start, ic_end);
+        }
 
         // total rows in q and rows per pass
         const int64_t nr = neq1*neq2;

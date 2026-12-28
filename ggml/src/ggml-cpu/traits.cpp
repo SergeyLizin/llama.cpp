@@ -1,5 +1,7 @@
 #include "traits.h"
 
+#include <cstdlib>
+
 #include "ggml-backend-impl.h"
 #include "ggml-backend.h"
 
@@ -22,14 +24,22 @@ bool ggml_cpu_extra_compute_forward(struct ggml_compute_params * params, struct 
     return false;
 }
 
-bool ggml_cpu_extra_compute_forward_mul_mat_pair(struct ggml_compute_params * params, struct ggml_tensor * op0, struct ggml_tensor * op1) {
+int ggml_cpu_try(void) {
+    static const int bits = [] {
+        const char * s = getenv("GGML_CPU_TRY");
+        return s ? atoi(s) : 0;
+    }();
+    return bits;
+}
+
+bool ggml_cpu_extra_compute_forward_mul_mat_pair(struct ggml_compute_params * params, struct ggml_tensor * op0, struct ggml_tensor * op1, struct ggml_tensor * glu) {
     for (auto extra : ggml_backend_cpu_get_extra_buffer_types()) {
         if (extra && extra->context) {
             auto buf_extra     = (ggml::cpu::extra_buffer_type *) extra->context;
             auto tensor_traits = buf_extra->get_tensor_traits(op0);
             if (tensor_traits) {
                 return tensor_traits == buf_extra->get_tensor_traits(op1) &&
-                       tensor_traits->compute_forward_mul_mat_pair(params, op0, op1);
+                       tensor_traits->compute_forward_mul_mat_pair(params, op0, op1, glu);
             }
         }
     }
