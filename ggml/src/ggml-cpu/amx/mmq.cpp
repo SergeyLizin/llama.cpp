@@ -201,27 +201,36 @@ struct tile_config_t{
 //    advanced-matrix-extensions-intrinsics-functions.html
 //
 
-inline void ggml_tile_config_init(void) {
-    static thread_local bool done = false;
+// The configs are constants: GCC 11 and 12 give _tile_loadconfig an 8-byte memory operand and drop
+// the other stores to a local config.
+struct tile_config_table_t {
+    tile_config_t tc[TILE_M + 1]; // by the number of rows in tiles A and C
+};
 
-    if (done) {
+constexpr tile_config_table_t make_tile_config_table(int rows_B, int colsb_A) {
+    tile_config_table_t t;
+    for (int m = 0; m <= TILE_M; ++m) {
+        t.tc[m].palette_id = 1;
+        for (int i = 0; i < 8; ++i) {
+            t.tc[m].rows[i]  = i < 2 ? rows_B : m;
+            t.tc[m].colsb[i] = i == 2 || i == 3 ? colsb_A : 64;
+        }
+    }
+    return t;
+}
+
+// `m` is the number of rows in tiles A and C, 0 if the config was changed elsewhere
+inline void ggml_tile_config_init(int m = TILE_M) {
+    static thread_local int cur = 0;
+
+    if (cur == m || m == 0) {
+        cur = m;
         return;
     }
 
-    alignas(64) tile_config_t tc = {};
-    tc.palette_id = 1;
-    tc.start_row = 0;
-    tc.rows[0] = 8;   tc.colsb[0] = 64;
-    tc.rows[1] = 8;   tc.colsb[1] = 64;
-    tc.rows[2] = 16;  tc.colsb[2] = 32;
-    tc.rows[3] = 16;  tc.colsb[3] = 32;
-    tc.rows[4] = 16;  tc.colsb[4] = 64;
-    tc.rows[5] = 16;  tc.colsb[5] = 64;
-    tc.rows[6] = 16;  tc.colsb[6] = 64;
-    tc.rows[7] = 16;  tc.colsb[7] = 64;
-
-    _tile_loadconfig(&tc);
-    done = true;
+    alignas(64) static constexpr tile_config_table_t table = make_tile_config_table(8, 32);
+    _tile_loadconfig(&table.tc[m]);
+    cur = m;
 }
 
 // we need an extra 16 * 4B (TILE_N * int32_t) for each NB/KB block for compensation.
