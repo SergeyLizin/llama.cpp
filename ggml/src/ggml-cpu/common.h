@@ -8,6 +8,7 @@
 
 #define GGML_FA_TILE_Q  64
 #define GGML_FA_TILE_KV 64
+#define GGML_FA_MAX_HEADS 8 // max q heads that share the packed K/V in one pass
 #define GGML_FA_PASS_Q  2048 // max q rows per pass when the KV cells are split between the threads, limits the memory for the partials
 
 #ifdef __cplusplus

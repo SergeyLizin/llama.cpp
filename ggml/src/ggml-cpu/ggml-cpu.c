@@ -3195,6 +3195,9 @@ struct ggml_cplan ggml_graph_plan(
                         // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + k_tmp + padding
                         size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK + DK)*n_tasks;
 
+                        // Q and VKQ32 of the other q heads in a pass
+                        prefill += sizeof(float)*(ggml_flash_attn_ext_heads_per_pass(node, 0) - 1)*(GGML_FA_TILE_Q*(DK + DV) + CACHE_LINE_SIZE/sizeof(float))*n_tasks;
+
                         // Small batches: each thread also has the partials (M, S, VKQ) of the q rows of one pass
                         if (ggml_flash_attn_ext_can_split_kv(node)) {
                             prefill += sizeof(float)*(MIN(ggml_nrows(node->src[0]), GGML_FA_PASS_Q)*(2+DV))*n_tasks;
