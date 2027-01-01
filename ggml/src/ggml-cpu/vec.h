@@ -1034,9 +1034,29 @@ inline static void ggml_vec_gelu_erf_bf16(const int n, ggml_bf16_t * y, const gg
 }
 
 #ifdef GGML_GELU_FP16
+#if defined(__AVX512F__)
+// same result as the scalar code
+inline static __m512 ggml_v_gelu_table(__m512 x) {
+    const __mmask16 lo = _mm512_cmp_ps_mask(x, _mm512_set1_ps(-10.0f), _CMP_LE_OQ);
+    const __mmask16 hi = _mm512_cmp_ps_mask(x, _mm512_set1_ps( 10.0f), _CMP_GE_OQ);
+    // gather reads 4 bytes, so it starts at the even element below
+    const __m512i i = _mm512_cvtepu16_epi32(_mm512_cvtps_ph(x, _MM_FROUND_TO_NEAREST_INT));
+    const __m512i v = _mm512_i32gather_epi32(_mm512_srli_epi32(i, 1), ggml_table_gelu_f16, 4);
+    const __m512i t = _mm512_srlv_epi32(v, _mm512_slli_epi32(_mm512_and_si512(i, _mm512_set1_epi32(1)), 4));
+    const __m512  y = _mm512_cvtph_ps(_mm512_cvtepi32_epi16(t));
+    return _mm512_mask_mov_ps(_mm512_maskz_mov_ps((__mmask16) ~lo, y), hi, x);
+}
+#endif
+
 inline static void ggml_vec_gelu_f32(const int n, float * y, const float * x) {
     uint16_t t;
-    for (int i = 0; i < n; ++i) {
+    int i = 0;
+#if defined(__AVX512F__)
+    for (; i + 15 < n; i += 16) {
+        _mm512_storeu_ps(y + i, ggml_v_gelu_table(_mm512_loadu_ps(x + i)));
+    }
+#endif
+    for (; i < n; ++i) {
         if (x[i] <= -10.0f) {
             y[i] = 0.0f;
         } else if (x[i] >= 10.0f) {
@@ -1726,7 +1746,15 @@ inline static void ggml_vec_reglu_bf16(const int n, ggml_bf16_t * y, const ggml_
 #ifdef GGML_GELU_FP16
 inline static void ggml_vec_geglu_f32(const int n, float * y, const float * x, const float * g) {
     uint16_t t;
-    for (int i = 0; i < n; ++i) {
+    int i = 0;
+#if defined(__AVX512F__)
+    for (; i + 15 < n; i += 16) {
+        const __m512 v = _mm512_loadu_ps(x + i);
+        const __mmask16 pos = _mm512_cmp_ps_mask(v, _mm512_set1_ps(-10.0f), _CMP_NLE_UQ);
+        _mm512_storeu_ps(y + i, _mm512_maskz_mul_ps(pos, ggml_v_gelu_table(v), _mm512_loadu_ps(g + i)));
+    }
+#endif
+    for (; i < n; ++i) {
         if (x[i] <= -10.0f) {
             y[i] = 0.0f;
         } else if (x[i] >= 10.0f) {

@@ -4295,8 +4295,18 @@ static void ggml_compute_forward_rms_norm_f32(
                 const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
 
                 ggml_float sum = 0.0;
-                // worth switching to explicit SIMD?
-                for (int64_t i00 = 0; i00 < ne00; i00++) {
+                int64_t i00 = 0;
+#if defined(__AVX512F__)
+                __m512d vsum[4] = { _mm512_setzero_pd(), _mm512_setzero_pd(), _mm512_setzero_pd(), _mm512_setzero_pd() };
+                for (; i00 + 31 < ne00; i00 += 32) {
+                    for (int j = 0; j < 4; j++) {
+                        const __m256 v = _mm256_loadu_ps(x + i00 + j*8);
+                        vsum[j] = _mm512_add_pd(vsum[j], _mm512_cvtps_pd(_mm256_mul_ps(v, v)));
+                    }
+                }
+                sum = _mm512_reduce_add_pd(_mm512_add_pd(_mm512_add_pd(vsum[0], vsum[1]), _mm512_add_pd(vsum[2], vsum[3])));
+#endif
+                for (; i00 < ne00; i00++) {
                     sum += (ggml_float)(x[i00] * x[i00]);
                 }
 
@@ -6488,7 +6498,26 @@ static void ggml_mrope_cache_init(
 
 template<typename T>
 static void rotate_pairs(const int64_t n, const int64_t n_offset, const float * cache, const T * src_data, T * dst_data, const int scale = 2) {
-  for (int64_t i0 = 0; i0 < n; i0 += 2) {
+  int64_t i0 = 0;
+#if defined(__AVX512F__)
+  if constexpr (std::is_same_v<T, float>) {
+    if (scale == 2 && n_offset >= 16) {
+      const __m512i even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+      const __m512i odd  = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+      for (; i0 + 31 < n; i0 += 32) {
+        const __m512 c0 = _mm512_loadu_ps(cache + i0);
+        const __m512 c1 = _mm512_loadu_ps(cache + i0 + 16);
+        const __m512 cos_theta = _mm512_permutex2var_ps(c0, even, c1);
+        const __m512 sin_theta = _mm512_permutex2var_ps(c0, odd,  c1);
+        const __m512 x0 = _mm512_loadu_ps(src_data + i0/2);
+        const __m512 x1 = _mm512_loadu_ps(src_data + i0/2 + n_offset);
+        _mm512_storeu_ps(dst_data + i0/2,            _mm512_fmsub_ps(x0, cos_theta, _mm512_mul_ps(x1, sin_theta)));
+        _mm512_storeu_ps(dst_data + i0/2 + n_offset, _mm512_fmadd_ps(x0, sin_theta, _mm512_mul_ps(x1, cos_theta)));
+      }
+    }
+  }
+#endif
+  for (; i0 < n; i0 += 2) {
     const int64_t ic = i0/scale; // hack for GGML_ROPE_TYPE_NORMAL, where we need ic = i0; for all other cases, ic = i0/2
 
     const float cos_theta = cache[i0 + 0];
