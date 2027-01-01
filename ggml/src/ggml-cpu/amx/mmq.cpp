@@ -1370,6 +1370,22 @@ void convert_B_packed_format(void * RESTRICT packed_B, const TB * RESTRICT B, in
     });
 }
 
+// 8 * sum(a) of each block of a row, after the KB blocks of the row
+inline size_t vnni_comp_size(ggml_type type, int M, int KB) {
+    return type == GGML_TYPE_Q4_0 && M == 1 ? KB * sizeof(int32_t) : 0;
+}
+
+inline void vnni_comp_A(block_q8_0 * A, int KB) {
+    int32_t * comp = reinterpret_cast<int32_t *>(A + KB);
+    for (int i = 0; i < KB; ++i) {
+        int sum = 0;
+        for (int k = 0; k < QK8_0; ++k) {
+            sum += A[i].qs[k];
+        }
+        comp[i] = 8 * sum;
+    }
+}
+
 template <typename TA, typename TB, typename TC, int BLOCK_M, int BLOCK_N, int BLOCK_K>
 struct tinygemm_kernel_vnni {};
 
@@ -1387,7 +1403,7 @@ struct tinygemm_kernel_vnni<block_q8_0, block_q4_0, float, BLOCK_M, BLOCK_N, BLO
         __m512 vc[COLS];
         __m512 vd1;
 
-        // sum of offsets, shared across COLS
+        // sum of offsets, shared across COLS, computed once per row by vnni_comp_A
         //
         // avx512-vnni does not have `_mm512_dpbssd_epi32`,
         // need to transform ss to us:
@@ -1396,7 +1412,7 @@ struct tinygemm_kernel_vnni<block_q8_0, block_q4_0, float, BLOCK_M, BLOCK_N, BLO
         //
         __m512i vcomp;
 
-        const __m512i off = _mm512_set1_epi8(8);
+        const int32_t * comp = reinterpret_cast<const int32_t *>(A + KB);
         const __m512i lowMask = _mm512_set1_epi8(0xF);
 
         auto loadc = [&](auto col) {
@@ -1405,13 +1421,12 @@ struct tinygemm_kernel_vnni<block_q8_0, block_q4_0, float, BLOCK_M, BLOCK_N, BLO
         Unroll<COLS>{}(loadc);
 
         auto compute = [&](auto col, auto i) {
-            // load a and compute compensation
+            // load a and its compensation
             if constexpr (col == 0) {
                 const int32_t * a_ptr = reinterpret_cast<const int32_t *>(A[0 * KB + i].qs);
-                vcomp = _mm512_setzero_si512();
+                vcomp = _mm512_set1_epi32(comp[i]);
                 for (int k = 0; k < 8; ++k) {
                     va[k] = _mm512_set1_epi32(a_ptr[k]);
-                    vcomp = _mm512_dpbusd_epi32(vcomp, off, va[k]);
                 }
                 vd1 = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(A[0 * KB + i].d));
             }
@@ -1420,6 +1435,7 @@ struct tinygemm_kernel_vnni<block_q8_0, block_q4_0, float, BLOCK_M, BLOCK_N, BLO
             __m512i vsum = _mm512_setzero_si512();
             const char * b_ptr = B + PACKED_INDEX(col, i, KB, TILE_SIZE);
             for (int k = 0; k < 8; k += 2) {
+                _mm_prefetch(b_ptr + k * 32 + 8 * TILE_SIZE, _MM_HINT_T0); // the weights come from memory
                 __m512i bytes = _mm512_loadu_si512((const __m512i *)(b_ptr + k * 32));
                 __m512i vb0 = _mm512_and_si512(bytes, lowMask);
                 vsum = _mm512_dpbusd_epi32(vsum, vb0, va[k + 0]);
@@ -2854,7 +2870,7 @@ size_t ggml_backend_amx_desired_wsize(const struct ggml_tensor * dst, int n_thre
     size_t desired_wsize = 0;
 
     GGML_DISPATCH_QTYPES(TYPE, [&] {
-        const size_t row_size_A = K / blck_size * sizeof(vec_dot_type);
+        const size_t row_size_A = K / blck_size * sizeof(vec_dot_type) + vnni_comp_size(TYPE, M, K / blck_size);
         desired_wsize = n_batch * M * row_size_A;
         if (use_gemm(TYPE, M)) {
             // packed panels of A, with room to align them
@@ -3076,7 +3092,7 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
     //TODO: performance improvement: merge quant A
  // if (params->ith == 0) {
         GGML_DISPATCH_QTYPES(TYPE, [&] {
-            const size_t row_size_A = K / blck_size * sizeof(vec_dot_type);
+            const size_t row_size_A = K / blck_size * sizeof(vec_dot_type) + vnni_comp_size(TYPE, M, K / blck_size);
             const size_t desired_wsize = n_batch * M * row_size_A;
             if (params->wsize < desired_wsize) {
                 GGML_ABORT("insufficient work space size");
@@ -3094,6 +3110,9 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
                     const float * A_data = (const float *)((const char *)src1->data + src1_offset);
                     char * wdata_batch = (char *)wdata + batch_idx * M * row_size_A;
                     from_float<vec_dot_type>(A_data + m * K, wdata_batch + m * row_size_A, K);
+                    if (vnni_comp_size(TYPE, M, 1)) {
+                        vnni_comp_A((block_q8_0 *) (wdata_batch + m * row_size_A), K / QK8_0);
+                    }
                 }
             });
         });
@@ -3111,7 +3130,7 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
             GGML_DISPATCH_QTYPES(TYPE, [&] {
                 const int KB = K / blck_size;
                 const int TILE_SIZE = get_tile_size<type>();
-                const int row_size_A = KB * sizeof(vec_dot_type);
+                const int row_size_A = KB * sizeof(vec_dot_type) + vnni_comp_size(TYPE, M, KB);
                 for (int i = begin; i < end; ++i) {
                     int batch_idx = i / NB;
                     int nb = i % NB;
