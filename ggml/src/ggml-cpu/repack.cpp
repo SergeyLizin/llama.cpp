@@ -16,6 +16,7 @@
 #include <cstring>
 #include <cassert>
 #include <cstdio>  // for GGML_ASSERT
+#include <vector>
 
 #include "repack.h"
 
@@ -5079,7 +5080,6 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
         if (use_gebp(op)) {
             // the packed rows, and one row for each thread
             size = ggml_q4_0_gebp_size(ne10, op->ne[1]) * op->ne[2] + (size_t) n_threads * (ggml_row_size(GGML_TYPE_Q8_0, ne10) + aux_row_bytes(ne10) + 64) + 64;
-            size += (size_t) n_threads * 2 * glu_size * sizeof(float) + 64;
         }
 #    endif
         // A * x of up to two LoRA adapters
@@ -5372,8 +5372,12 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
 
         // in steps that keep the results in the L2 cache for the GEGLU
         const int64_t step = local ? glu_cols : glu && !queue ? MAX((int64_t) 32768 / MAX(ne11, (int64_t) 1) / ps, (int64_t) 2) * ps : ne01;
-        float * wglu = (float *) GGML_PAD((uintptr_t) (wlora + nrows1 * 2 * GGML_CPU_LORA_MAX_RANK), 64) + ith * 2 * glu_size;
-        GGML_ASSERT(!local || (char *) (wglu + 2 * glu_size) <= wdata + params->wsize);
+        // not in wdata: a larger work buffer made the generation 2-3 % slower on Cascade Lake
+        static thread_local std::vector<float> glu_buf;
+        if (local && glu_buf.empty()) {
+            glu_buf.resize(2 * glu_size + 16);
+        }
+        float * wglu = (float *) GGML_PAD((uintptr_t) glu_buf.data(), 64);
         for (int64_t ic = ith; ic < nranges; ic = queue ? ggml_threadpool_chunk_add(params->threadpool, 1) : nranges) {
             const int64_t s0 = np * ic / nranges * ps;
             const int64_t e0 = np * (ic + 1) / nranges * ps;
