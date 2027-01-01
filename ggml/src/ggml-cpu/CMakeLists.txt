@@ -39,6 +39,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/traits.h
         ggml-cpu/amx/amx.cpp
         ggml-cpu/amx/amx.h
+        ggml-cpu/amx/gemm-bf16.cpp
+        ggml-cpu/amx/gemm-bf16.h
         ggml-cpu/amx/mmq.cpp
         ggml-cpu/amx/mmq.h
         ggml-cpu/tiled/tiled.cpp
