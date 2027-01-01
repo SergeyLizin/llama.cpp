@@ -9320,6 +9320,12 @@ static void ggml_fa_transpose(float * GGML_RESTRICT dst, int64_t ldd, const floa
     }
 }
 
+// The tiled kernel can run its GEMMs on AMX in bf16, also sets up the tiles of the calling thread
+static bool ggml_flash_attn_ext_can_use_amx(const ggml_tensor * k, const ggml_tensor * v) {
+    const auto is_float = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16; };
+    return k->ne[0] % 32 == 0 && v->ne[0] % 16 == 0 && is_float(k) && is_float(v) && ggml_amx_bf16_init();
+}
+
 // The q heads that share a KV head can run in one pass over the KV tiles: K, V and the mask are read and converted once.
 // Returns the number of q heads in a pass. More heads make fewer and larger jobs, n_jobs is the number of jobs to keep.
 int64_t ggml_flash_attn_ext_heads_per_pass(const ggml_tensor * dst, int64_t n_jobs) {
@@ -9336,6 +9342,11 @@ int64_t ggml_flash_attn_ext_heads_per_pass(const ggml_tensor * dst, int64_t n_jo
 #if !defined(__AMX_BF16__)
     return 1; // the F32 kernel is slower than the conversion, there is nothing to win
 #endif
+
+    // small batches never reach the grouped kernel, and it only pays off on the AMX path
+    if (q->ne[1] < GGML_FA_TILE_Q || k->ne[0] % 32 != 0 || v->ne[0] % 16 != 0) {
+        return 1;
+    }
 
     if (!is_float(k) || !is_float(v) || k->ne[2] != v->ne[2] || (mask && mask->ne[2] != 1) || max_bias > 0.0f || dst->src[6]) {
         return 1;
@@ -9354,12 +9365,13 @@ int64_t ggml_flash_attn_ext_heads_per_pass(const ggml_tensor * dst, int64_t n_jo
     return 1;
 }
 
-// Scratch size of the tiled kernel per thread, in floats
-static int64_t ggml_flash_attn_ext_tiled_scratch(int64_t DK, int64_t DV, int64_t n_heads) {
+// Scratch size of the tiled kernel per thread, in floats, the graph planner uses it too
+int64_t ggml_flash_attn_ext_tiled_scratch(int64_t DK, int64_t DV, int64_t n_heads) {
     static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
     static constexpr int64_t KV_TILE_SZ = ggml_fa_tile_config::KV;
 
     return Q_TILE_SZ*DK + 2*Q_TILE_SZ*KV_TILE_SZ + Q_TILE_SZ*DV + KV_TILE_SZ*DV + KV_TILE_SZ*DK + DK + CACHE_LINE_SIZE_F32 +
+        2*n_heads*Q_TILE_SZ + Q_TILE_SZ*KV_TILE_SZ/2 + 16*KV_TILE_SZ + CACHE_LINE_SIZE_F32 +
         (n_heads - 1)*(Q_TILE_SZ*(DK + DV) + CACHE_LINE_SIZE_F32);
 }
 
@@ -9457,9 +9469,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
     const ggml_tensor * bias_idxs = dst->src[7];
     const int64_t n_bins = bias ? bias->ne[0] : 0;
 
-    const bool can_use_amx = !split_kv && DK % 32 == 0 && DV % 16 == 0 &&
-        (k_type == GGML_TYPE_F32 || k_type == GGML_TYPE_F16) && (v_type == GGML_TYPE_F32 || v_type == GGML_TYPE_F16) &&
-        ggml_amx_bf16_init();
+    const bool can_use_amx = !split_kv && ggml_flash_attn_ext_can_use_amx(k, v);
 
     int ir = ir0;
     while (ir < ir1) {
@@ -9491,15 +9501,6 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             tile_rows -= tile_rows % 16;
         }
 
-        GGML_ASSERT(n_heads <= GGML_FA_MAX_HEADS);
-        float S_all[GGML_FA_MAX_HEADS*Q_TILE_SZ];
-        float M_all[GGML_FA_MAX_HEADS*Q_TILE_SZ];
-
-        for (int i = 0 ; i < n_heads*Q_TILE_SZ; ++i) {
-            S_all[i] = 0.;
-            M_all[i] = -INFINITY;
-        }
-
         // slope and mask of each row
         float slope[Q_TILE_SZ];
         const ggml_fp16_t * mp_rows[Q_TILE_SZ];
@@ -9522,6 +9523,9 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         // V32:    KV_TILE_SZ * DV (F32 buffer for V tile)
         // K_f32:  KV_TILE_SZ * DK (F32 buffer for K tile — GEMM path)
         // k_tmp:  DK (temporary F32 row for dequantizing K)
+        // Sb:     Q_TILE_SZ * KV_TILE_SZ (softmax in bf16, AMX path)
+        // KQT:    16 * KV_TILE_SZ (rows of the softmax before the conversion to bf16, AMX path)
+        // S, M:   n_heads * Q_TILE_SZ each (online softmax state)
         float * base  = (float *) params->wdata + ith*ggml_flash_attn_ext_tiled_scratch(DK, DV, n_heads);
         base = (float *) GGML_PAD((uintptr_t) base, 64); // the scratch has room for this
 
@@ -9533,9 +9537,19 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         float * K_f32  = V32 + KV_TILE_SZ * DV;
         float * k_tmp  = K_f32 + KV_TILE_SZ * DK;
 
+        ggml_bf16_t * Sb    = (ggml_bf16_t *) GGML_PAD((uintptr_t) (k_tmp + DK), 64);
+        float       * KQT   = (float *) (Sb + Q_TILE_SZ * KV_TILE_SZ);
+        float       * S_all = KQT + 16 * KV_TILE_SZ;
+        float       * M_all = S_all + n_heads * Q_TILE_SZ;
+
+        for (int i = 0 ; i < n_heads*Q_TILE_SZ; ++i) {
+            S_all[i] = 0.;
+            M_all[i] = -INFINITY;
+        }
+
         // Q and VKQ32 of the other heads of the pass
         const int64_t head_stride = Q_TILE_SZ*(DK + DV) + CACHE_LINE_SIZE_F32;
-        float * heads = (float *) GGML_PAD((uintptr_t) (k_tmp + DK), 64) - head_stride;
+        float * heads = (float *) GGML_PAD((uintptr_t) (M_all + n_heads * Q_TILE_SZ), 64) - head_stride;
         const auto head_Q   = [&](int g) -> float * { return g == 0 ? (float *) Q_q : heads + g*head_stride; };
         const auto head_VKQ = [&](int g) -> float * { return g == 0 ? VKQ32 : heads + g*head_stride + Q_TILE_SZ*DK; };
 
@@ -9734,11 +9748,11 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                     // VKQ32 += softmax(KQ) * V
                     if (use_amx) {
                         memset(KQ + n_kq, 0, (kv_pad - kv_tile)*tile_rows*sizeof(float));
-                        alignas(64) float       KQT[Q_TILE_SZ*KV_TILE_SZ];
-                        alignas(64) ggml_bf16_t Sb[Q_TILE_SZ*KV_TILE_SZ];
-                        ggml_fa_transpose(KQT, KV_TILE_SZ, KQ, tile_rows, kv_pad, tile_rows);
-                        for (int tq = 0; tq < tile_rows; tq++) {
-                            ggml_amx_bf16_convert_row(Sb + tq*KV_TILE_SZ, KQT + tq*KV_TILE_SZ, GGML_TYPE_F32, kv_pad);
+                        for (int tq = 0; tq < tile_rows; tq += 16) { // tile_rows is a multiple of 16
+                            ggml_fa_transpose(KQT, KV_TILE_SZ, KQ + tq, tile_rows, kv_pad, 16);
+                            for (int i = 0; i < 16; i++) {
+                                ggml_amx_bf16_convert_row(Sb + (tq + i)*KV_TILE_SZ, KQT + i*KV_TILE_SZ, GGML_TYPE_F32, kv_pad);
+                            }
                         }
                         ggml_amx_bf16_gemm(VKQ, DV, Sb, KV_TILE_SZ, Vb, tile_rows, kv_pad, DV, true);
                         continue;
@@ -10245,14 +10259,25 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
         // total rows in q, the tiled kernel takes the rows of n_heads heads at once
         const int64_t n_heads = use_tiled ? ggml_flash_attn_ext_heads_per_pass(dst, nth == 1 ? 1 : 4*nth) : 1;
-        const int64_t nr      = neq1*(neq2/n_heads)*neq3;
+        const int64_t n_hpass = (neq2/n_heads)*neq3;
+
+        // Work is split in units of q_step rows that start at a head boundary. The AMX kernel takes multiples of 16 rows and
+        // leaves the rest to F32, so its units are whole tiles, or parts of a tile if there are too few for the threads.
+        int64_t q_step = 1;
+        if (use_tiled && ggml_flash_attn_ext_can_use_amx(k, v)) {
+            const auto n_units = [&](int64_t step) { return (neq1 + step - 1)/step*n_hpass; };
+            q_step = n_units(64) >= 4*nth || nth == 1 ? 64 : n_units(32) >= 4*nth ? 32 : n_units(16) >= nth ? 16 : 1;
+        }
+        const int64_t q_units = (neq1 + q_step - 1)/q_step; // per head
+        const int64_t nr      = q_units*n_hpass;
+        const auto    row     = [&](int64_t iu) { return iu/q_units*neq1 + iu%q_units*q_step; };
 
         // disable for NUMA
         const bool disable_chunking = ggml_is_numa();
 
         // 4x chunks per thread
         int nth_scaled = nth * 4;
-        int64_t chunk_size = (nr + nth_scaled - 1) / nth_scaled;
+        int64_t chunk_size = q_step > 1 ? MAX(nr / nth_scaled, 1) : (nr + nth_scaled - 1) / nth_scaled; // round to more chunks, the units are large
         int64_t nchunk     = (nr + chunk_size - 1) / chunk_size;
 
         if (nth == 1 || nchunk < nth || disable_chunking) {
@@ -10270,8 +10295,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         int current_chunk = ith;
 
         while (current_chunk < nchunk) {
-            const int64_t ir0 = dr * current_chunk;
-            const int64_t ir1 = MIN(ir0 + dr, nr);
+            const int64_t ir0 = row(MIN(dr * current_chunk, nr));
+            const int64_t ir1 = row(MIN(dr * (current_chunk + 1), nr));
 
             if (use_tiled) {
                 ggml_compute_forward_flash_attn_ext_tiled<false>(params, dst, ir0, ir1, 0, n_kv_cols, nullptr, 0, n_heads);

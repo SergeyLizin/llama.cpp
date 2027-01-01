@@ -88,6 +88,7 @@ void ggml_compute_forward_fill(const struct ggml_compute_params * params, struct
 void ggml_compute_forward_sleep(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_flash_attn_ext(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 int64_t ggml_flash_attn_ext_heads_per_pass(const struct ggml_tensor * dst, int64_t n_jobs);
+int64_t ggml_flash_attn_ext_tiled_scratch(int64_t DK, int64_t DV, int64_t n_heads);
 bool ggml_flash_attn_ext_can_split_kv(const struct ggml_tensor * dst);
 void ggml_compute_forward_flash_attn_back(
         const struct ggml_compute_params * params,
