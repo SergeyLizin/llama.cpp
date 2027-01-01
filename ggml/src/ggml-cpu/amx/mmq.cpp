@@ -2968,12 +2968,28 @@ static void gemm_mul_mat(const ggml_compute_params * params, const ggml_cpu_mul_
             for (int m = m0; m < m1; ++m) {
                 const size_t off = ggml_batch_offset(dst, batch_idx, ne2) + m * dst->nb[1] + n0 * TILE_N * sizeof(float);
                 const size_t loc = (size_t) (m - m0) * nc;
-                for (int j = 0; j < group.n_ops; ++j) {
+                for (int j = 0; j < group.n_ops && !(group.glu && group.glu_only); ++j) {
                     memcpy((char *) group.dst[j]->data + off, C[j] + loc, nc * sizeof(float));
+                }
+                if (group.glu) {
+                    const int x = group.glu->src[0] == group.dst[0] ? 0 : 1;
+                    ggml_vec_geglu_f32(nc, (float *) ((char *) group.glu->data + off), C[x] + loc, C[1 - x] + loc);
                 }
             }
         }
     }
+}
+
+bool ggml_backend_amx_mul_mat_group(const ggml_compute_params * params, const ggml_cpu_mul_mat_group * group) {
+    const ggml_tensor * op = group->ops[0];
+    if (group->n_ops != 2 || group->lora_a[0] || group->lora_a[1] || op->src[0]->type != GGML_TYPE_Q4_0 || !use_gemm(op->src[0]->type, op->ne[1])) {
+        return false;
+    }
+    if (!ggml_are_same_stride(group->dst[0], group->dst[1]) || (group->glu && !ggml_are_same_stride(group->dst[0], group->glu))) {
+        return false;
+    }
+    gemm_mul_mat(params, *group);
+    return true;
 }
 
 // NB: mixed dtype gemm with Advanced Matrix Extensions (Intel AMX)

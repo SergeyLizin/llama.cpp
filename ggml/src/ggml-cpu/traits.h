@@ -21,6 +21,7 @@ struct ggml_cpu_mul_mat_group {
     const struct ggml_tensor * lora_b[2];
     float                lora_scale[2];
     struct ggml_tensor * glu; // GEGLU of dst[0] and dst[1], or NULL
+    bool                 glu_only; // only the GLU reads dst[0] and dst[1], they do not have to be written
 };
 
 #define GGML_CPU_LORA_MAX_RANK 64

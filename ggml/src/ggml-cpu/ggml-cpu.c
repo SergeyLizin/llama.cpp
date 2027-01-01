@@ -3395,6 +3395,9 @@ static int ggml_cpu_try_fuse_ops(
                     ok = ok && (d == s || d + n <= s || s + n <= d);
                 }
                 group.glu = ok ? t : NULL;
+                group.glu_only = ((d0->flags | d1->flags) & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                    ggml_node_get_use_count(cgraph, node_n + n0 - 1)      == 1 &&
+                    ggml_node_get_use_count(cgraph, node_n + n0 + n1 - 1) == 1;
             }
         }
 
