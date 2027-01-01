@@ -9,6 +9,8 @@
 #include "ggml-cpu-impl.h"
 #include "simd-mappings.h"
 #include "quants.h"
+#include "traits.h"
+#include "vec.h"
 #include "ggml-quants.h"
 #include <algorithm>
 #include <type_traits>
@@ -2272,6 +2274,119 @@ void tinygemm_kernel_amx(int M, int N, int KB, const void * RESTRICT _A, const v
     return;
 }
 
+// GEMM for Q4_0 with few rows: AVX512-VNNI straight from the packed B, with the float sums in registers.
+// A is packed once per op into aligned panels.
+struct alignas(64) gemm_tile_t {
+    int8_t  q[TILE_M * TILE_K];
+    float   d[TILE_M];
+    int32_t comp[TILE_M]; // A only: -8 * sum(q) of each row
+};
+
+constexpr int GEMM_KC    = 80;          // blocks of K, an unpacked column panel of B stays close to L1
+constexpr int GEMM_VNNI_MAX_M = 32; // more rows are faster in the AMX kernel
+
+inline bool use_gemm(ggml_type type, int M) {
+    return M > 1 && type == GGML_TYPE_Q4_0 && M < GEMM_VNNI_MAX_M;
+}
+
+// quantize and pack rows [0, nr) and blocks [k0, k0 + kc) of x, a panel has up to TILE_M rows
+inline void gemm_pack_A(gemm_tile_t * RESTRICT panel, const float * RESTRICT x, size_t ldx, int nr, int k0, int kc) {
+    constexpr int STEP = 16;
+    block_q8_0 tmp[STEP];
+    for (int k = k0; k < k0 + kc; k += STEP) {
+        const int nk = std::min(STEP, k0 + kc - k);
+        for (int m = 0; m < nr; ++m) {
+            from_float<block_q8_0>(x + m * ldx + k * TILE_K, (char *) tmp, nk * TILE_K);
+            for (int i = 0; i < nk; ++i) {
+                memcpy(panel[k + i].q + m * TILE_K, tmp[i].qs, TILE_K);
+                panel[k + i].d[m] = GGML_CPU_FP16_TO_FP32(tmp[i].d);
+                const __m256i sum = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_set1_epi8(8), _mm256_loadu_si256((const __m256i *) tmp[i].qs));
+                const __m128i s4  = _mm_hadd_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
+                const __m128i s2  = _mm_hadd_epi32(s4, s4);
+                panel[k + i].comp[m] = -(_mm_cvtsi128_si32(s2) + _mm_extract_epi32(s2, 1));
+            }
+        }
+    }
+}
+
+// C[NR, NC * 16] = A[NR, KB * 32] * B[NC * 16, KB * 32], sum(q * a) = sum((q + 8) * a) - 8 * sum(a)
+template <int NR, int NC>
+void gemm_kernel_vnni(int KB, const gemm_tile_t * RESTRICT A, int m0, const char * RESTRICT B, float * RESTRICT C, int ldc) {
+    static_assert(NR * NC <= 14, "vc, vi and 3 temporaries have to fit in 32 registers");
+    const int TILE_SIZE = get_tile_size<block_q4_0>();
+    constexpr int SCALES = TILE_N * TILE_K / 2;
+
+    __m512 vc[NR * NC];
+    Unroll<NR * NC>{}([&](auto i) { vc[i] = _mm512_setzero_ps(); });
+
+    const __m512i mask = _mm512_set1_epi8(0xF);
+    for (int k = 0; k < KB; ++k) {
+        const int8_t * a = A[k].q + m0 * TILE_K;
+        const char   * b = B + k * TILE_SIZE;
+
+        __m512i vi[NR * NC];
+        Unroll<NR * NC>{}([&](auto i) { vi[i] = _mm512_set1_epi32(A[k].comp[m0 + i / NC]); });
+
+        Unroll<4>{}([&](auto j) {
+            Unroll<NC>{}([&](auto c) {
+                const char * p = b + c * KB * TILE_SIZE + j * 64;
+                _mm_prefetch(p + 8 * TILE_SIZE, _MM_HINT_T0);
+                const __m512i v  = _mm512_loadu_si512(p);
+                const __m512i lo = _mm512_and_si512(v, mask);
+                const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), mask);
+                Unroll<NR>{}([&](auto r) {
+                    int32_t a0, a1;
+                    memcpy(&a0, a + r * TILE_K + j * 8,     4);
+                    memcpy(&a1, a + r * TILE_K + j * 8 + 4, 4);
+                    __m512i & x = vi[r * NC + c];
+                    x = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(x, lo, _mm512_set1_epi32(a0)), hi, _mm512_set1_epi32(a1));
+                });
+            });
+        });
+
+        Unroll<NC>{}([&](auto c) {
+            const __m512 vd0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (b + c * KB * TILE_SIZE + SCALES)));
+            Unroll<NR>{}([&](auto r) {
+                const __m512 vd = _mm512_mul_ps(vd0, _mm512_set1_ps(A[k].d[m0 + r]));
+                vc[r * NC + c] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(vi[r * NC + c]), vd, vc[r * NC + c]);
+            });
+        });
+    }
+
+    Unroll<NR * NC>{}([&](auto i) { _mm512_storeu_ps(C + (i / NC) * ldc + (i % NC) * TILE_N, vc[i]); });
+}
+
+// n1 - n0 is even, C points to the first element of the block
+inline void gemm_vnni(int M, int KB, int n0, int n1, const gemm_tile_t * A, const char * B, float * C, int ldc) {
+    const int TILE_SIZE = get_tile_size<block_q4_0>();
+    int nr;
+    for (int m = 0; m < M; m += nr) {
+        // stay in one panel of A
+        nr = std::min(M - m, TILE_M - m % TILE_M);
+        nr = nr > 14 ? 8 : nr;
+        int nc;
+        for (int n = n0; n < n1; n += nc) {
+            nc = nr <= 3 && n1 - n >= 4 ? 4 : nr <= 7 ? 2 : 1;
+            const gemm_tile_t * a = A + (size_t) (m / TILE_M) * KB;
+            const char * b = B + PACKED_INDEX(n, 0, KB, TILE_SIZE);
+            float * c = C + (size_t) m * ldc + (n - n0) * TILE_N;
+            switch (nr * 8 + nc) {
+#define GEMM_CASE(NR, NC) case NR * 8 + NC: gemm_kernel_vnni<NR, NC>(KB, a, m % TILE_M, b, c, ldc); break
+                GEMM_CASE( 1, 4); GEMM_CASE( 2, 4); GEMM_CASE( 3, 4);
+                GEMM_CASE( 1, 2); GEMM_CASE( 2, 2); GEMM_CASE( 3, 2); GEMM_CASE( 4, 2);
+                GEMM_CASE( 5, 2); GEMM_CASE( 6, 2); GEMM_CASE( 7, 2); GEMM_CASE( 8, 1);
+                GEMM_CASE( 9, 1); GEMM_CASE(10, 1); GEMM_CASE(11, 1); GEMM_CASE(12, 1);
+                GEMM_CASE(13, 1); GEMM_CASE(14, 1);
+#undef GEMM_CASE
+                default: GGML_ABORT("unexpected block size");
+            }
+        }
+    }
+}
+
+constexpr int GEMM_MC    = 256;                      // rows and columns of a block of C
+constexpr int GEMM_NC    = 256;
+
 } // anonymous namespace
 
 // get the packed tensor size for quantized weights
@@ -2318,7 +2433,12 @@ inline int64_t ggml_batch_offset(const ggml_tensor * t, int64_t batch_idx, int64
     return i3 * t->nb[3] + i2 * t->nb[2];
 }
 
-size_t ggml_backend_amx_desired_wsize(const struct ggml_tensor * dst) {
+// two blocks of C for each thread
+static size_t gemm_wsize_C(ggml_type type, int M, int n_threads) {
+    return type == GGML_TYPE_Q4_0 ? (size_t) n_threads * 2 * std::min(M, GEMM_MC) * GEMM_NC * sizeof(float) : 0;
+}
+
+size_t ggml_backend_amx_desired_wsize(const struct ggml_tensor * dst, int n_threads) {
     struct ggml_tensor * src0 = dst->src[0];
 
     const enum ggml_type TYPE = src0->type;
@@ -2337,9 +2457,89 @@ size_t ggml_backend_amx_desired_wsize(const struct ggml_tensor * dst) {
     GGML_DISPATCH_QTYPES(TYPE, [&] {
         const size_t row_size_A = K / blck_size * sizeof(vec_dot_type);
         desired_wsize = n_batch * M * row_size_A;
+        if (use_gemm(TYPE, M)) {
+            // packed panels of A, with room to align them
+            desired_wsize = n_batch * div_up(M, TILE_M) * (K / blck_size) * sizeof(gemm_tile_t) + alignof(gemm_tile_t);
+        }
+        if (use_gemm(TYPE, M)) {
+            desired_wsize = GGML_PAD(desired_wsize, 64) + gemm_wsize_C(TYPE, M, n_threads);
+        }
     });
 
     return desired_wsize;
+}
+
+// Q4_0 with a few rows, see use_gemm
+// the ops of the group have the same src[1] and src[0] of the same shape, there can be two of them for Q4_0
+static void gemm_mul_mat(const ggml_compute_params * params, const ggml_cpu_mul_mat_group & group) {
+    const struct ggml_tensor * dst  = group.ops[0];
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+
+    const enum ggml_type TYPE = src0->type;
+
+    const int M   = dst->ne[1];
+    const int N   = dst->ne[0];
+    const int K   = src0->ne[0];
+
+    const int64_t ne2 = dst->ne[2];
+    const int64_t n_batch = ne2 * dst->ne[3];
+
+    const int KB = K / TILE_K;
+    const int MP = div_up(M, TILE_M);
+    const int NP = N / TILE_N;
+    const int KP = div_up(KB, GEMM_KC);
+    const size_t ldx = src1->nb[1] / sizeof(float);
+
+    if (params->wsize < ggml_backend_amx_desired_wsize(dst, params->nth)) {
+        GGML_ABORT("insufficient work space size");
+    }
+    gemm_tile_t * A = (gemm_tile_t *) GGML_PAD((uintptr_t) params->wdata, alignof(gemm_tile_t));
+
+    parallel_for_ggml(params, n_batch * MP * KP, [&](int begin, int end) {
+        for (int i = begin; i < end; ++i) {
+            const int k0 = (i % KP) * GEMM_KC;
+            const int mp = i / KP % MP;
+            const int64_t batch_idx = i / KP / MP;
+            const float * x = (const float *) ((const char *) src1->data + ggml_batch_offset(src1, batch_idx, ne2));
+            gemm_pack_A(A + (batch_idx * MP + mp) * KB, x + mp * TILE_M * ldx, ldx,
+                std::min(TILE_M, M - mp * TILE_M), k0, std::min(GEMM_KC, KB - k0));
+        }
+    });
+
+    // the first chunk of each thread is fixed, the rest go to the threads that finish first
+    const int step   = std::max<int>(2, std::min<int>(GEMM_NC / TILE_N, GGML_PAD(NP / (params->nth * 4), 2)));
+    const int nchunk = div_up(NP, step);
+
+    if (params->ith == 0) {
+        ggml_threadpool_chunk_set(params->threadpool, params->nth);
+    }
+    ggml_barrier(params->threadpool);
+
+    // Q4_0: the blocks of C are computed here and written once, the rows of C are far apart and do not fit in L2
+    const size_t size_C = gemm_wsize_C(TYPE, M, 1) / sizeof(float);
+    float * Cl = (float *) ((char *) params->wdata + params->wsize) - (params->ith + 1) * size_C;
+    Cl = (float *) ((uintptr_t) Cl & ~(uintptr_t) 63);
+    float * C[2] = { Cl, Cl + size_C / 2 };
+
+    for (int i = params->ith; i < n_batch * nchunk; i = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+        const int64_t batch_idx = i / nchunk;
+        const int n0 = (i % nchunk) * step;
+        const int n1 = std::min(NP, n0 + step);
+        const int nc = (n1 - n0) * TILE_N;
+
+        const char * B[2] = { nullptr, nullptr };
+        for (int j = 0; j < group.n_ops; ++j) {
+            B[j] = (const char *) group.ops[j]->src[0]->data;
+        }
+        for (int j = 0; j < group.n_ops; ++j) {
+            gemm_vnni(M, KB, n0, n1, A + batch_idx * MP * KB, B[j], C[j], nc);
+            for (int m = 0; m < M; ++m) {
+                const size_t off = ggml_batch_offset(dst, batch_idx, ne2) + m * dst->nb[1] + n0 * TILE_N * sizeof(float);
+                memcpy((char *) group.dst[j]->data + off, C[j] + (size_t) m * nc, nc * sizeof(float));
+            }
+        }
+    }
 }
 
 // NB: mixed dtype gemm with Advanced Matrix Extensions (Intel AMX)
@@ -2408,6 +2608,15 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
                 }
             });
         });
+        return;
+    }
+
+    if (use_gemm(TYPE, M)) {
+        ggml_cpu_mul_mat_group group = {};
+        group.n_ops  = 1;
+        group.ops[0] = dst;
+        group.dst[0] = dst;
+        gemm_mul_mat(params, group);
         return;
     }
 
