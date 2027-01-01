@@ -9941,7 +9941,7 @@ bool ggml_flash_attn_ext_can_split_kv(const ggml_tensor * dst) {
 
     return q->ne[1] < GGML_FA_TILE_Q && q->ne[3] == 1 &&
         (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16) && k->type == v->type &&
-        k->ne[2] == v->ne[2] && q->ne[1]*q->ne[2] >= 8*k->ne[2] && // enough rows per KV head to pay for packing K
+        k->ne[2] == v->ne[2] && q->ne[1]*q->ne[2] >= 4*k->ne[2] && // enough rows per KV head to pay for packing K
         (kv_rows ? kv_rows->ne[0] : k->ne[1]) >= 512;
 #else
     GGML_UNUSED(dst);
