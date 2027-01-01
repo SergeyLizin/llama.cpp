@@ -5060,6 +5060,9 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
 
     // many rows: the activations are packed for ggml_gemm_q4_0_16x4_q8_0_gebp
     static constexpr int64_t gebp_rows = 96;
+    // the results of a block of rows, if only the GEGLU reads them
+    static constexpr int64_t glu_cols = 256;
+    static constexpr int64_t glu_size = gebp_rows * glu_cols;
     static bool use_gebp(const ggml_tensor * op) {
         return TYPE == GGML_TYPE_Q4_0 && NR == 16 && op->ne[1] >= 18 && op->ne[0] % 32 == 0;
     }
@@ -5076,6 +5079,7 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
         if (use_gebp(op)) {
             // the packed rows, and one row for each thread
             size = ggml_q4_0_gebp_size(ne10, op->ne[1]) * op->ne[2] + (size_t) n_threads * (ggml_row_size(GGML_TYPE_Q8_0, ne10) + aux_row_bytes(ne10) + 64) + 64;
+            size += (size_t) n_threads * 2 * glu_size * sizeof(float) + 64;
         }
 #    endif
         // A * x of up to two LoRA adapters
@@ -5244,25 +5248,27 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
 
     static void group_range(const ggml_cpu_mul_mat_group & group, int i, int64_t s0, int64_t e0, int64_t r0, int64_t r1, int64_t i12,
                             const char * wdata, const char * waux, size_t nbw1, size_t nba1, const float * wlora, int64_t nrows1) {
-        gemm_range(group.ops[i], group.dst[i], s0, e0, r0, r1, i12, wdata, waux, nbw1, nba1);
+        const ggml_tensor * dst = group.dst[i];
+        gemm_range(group.ops[i], (float *) ((char *) dst->data + r0 * dst->nb[1] + i12 * dst->nb[2]) + s0, dst->nb[1] / sizeof(float), s0, e0, r0, r1, i12, wdata, waux, nbw1, nba1);
         if (group.lora_a[i]) {
             lora_range(group, i, s0, e0, r0, r1, i12, wlora + i * nrows1 * GGML_CPU_LORA_MAX_RANK);
         }
     }
 
-    static void gemm_range(const ggml_tensor * op, const ggml_tensor * dst, int64_t s0, int64_t e0, int64_t r0, int64_t r1, int64_t i12, const char * wdata, const char * waux, size_t nbw1, size_t nba1) {
+    // s: the result of row r0 and column s0
+    static void gemm_range(const ggml_tensor * op, float * s, size_t bs, int64_t s0, int64_t e0, int64_t r0, int64_t r1, int64_t i12, const char * wdata, const char * waux, size_t nbw1, size_t nba1) {
         const ggml_tensor * src0 = op->src[0];
         const int64_t       ne11 = op->src[1]->ne[1];
 #    if defined(__AVX512VNNI__) && defined(__AVX512VL__)
         if (use_gebp(op)) {
             const int64_t n = src0->ne[0];
-            ggml_gemm_q4_0_16x4_q8_0_gebp(n, (float *) ((char *) dst->data + r0 * dst->nb[1] + i12 * dst->nb[2]) + s0, dst->nb[1] / sizeof(float),
+            ggml_gemm_q4_0_16x4_q8_0_gebp(n, s, bs,
                                           (const char *) src0->data + s0 * src0->nb[1], wdata + ggml_q4_0_gebp_size(n, ne11) * i12 + ggml_q4_0_gebp_size(n, r0),
                                           (int) (r1 - r0), (int) (e0 - s0));
             return;
         }
 #    endif
-        gemm_vnni<TYPE, NR>((int) src0->ne[0], (float *) ((char *) dst->data + r0 * dst->nb[1] + i12 * dst->nb[2]) + s0, dst->nb[1] / sizeof(float),
+        gemm_vnni<TYPE, NR>((int) src0->ne[0], s, bs,
                             (const char *) src0->data + s0 * src0->nb[1], wdata + (i12 * ne11 + r0) * nbw1, waux + (i12 * ne11 + r0) * nba1,
                             (int) (r1 - r0), (int) (e0 - s0));
     }
@@ -5352,6 +5358,7 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
         // A few rows: a fixed range of panels per thread. Many rows: the threads take smaller ranges from the queue,
         // there a slow thread costs more than the shared counter.
         const bool    queue   = nrows1 >= 32 && nth > 1;
+        const bool    local   = gebp && glu && group.glu_only && n_ops == 2 && !group.lora_a[0] && !group.lora_a[1];
         const int64_t ps      = gebp ? 2 * NR : NR; // gebp takes two panels at a time
         const int64_t np      = ne01 / ps;
         // the weights of a range and a block of rows stay in the L2 cache
@@ -5364,7 +5371,9 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
         ggml_barrier(params->threadpool);
 
         // in steps that keep the results in the L2 cache for the GEGLU
-        const int64_t step = glu && !queue ? MAX((int64_t) 32768 / MAX(ne11, (int64_t) 1) / ps, (int64_t) 2) * ps : ne01;
+        const int64_t step = local ? glu_cols : glu && !queue ? MAX((int64_t) 32768 / MAX(ne11, (int64_t) 1) / ps, (int64_t) 2) * ps : ne01;
+        float * wglu = (float *) GGML_PAD((uintptr_t) (wlora + nrows1 * 2 * GGML_CPU_LORA_MAX_RANK), 64) + ith * 2 * glu_size;
+        GGML_ASSERT(!local || (char *) (wglu + 2 * glu_size) <= wdata + params->wsize);
         for (int64_t ic = ith; ic < nranges; ic = queue ? ggml_threadpool_chunk_add(params->threadpool, 1) : nranges) {
             const int64_t s0 = np * ic / nranges * ps;
             const int64_t e0 = np * (ic + 1) / nranges * ps;
@@ -5373,6 +5382,18 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
                     const int64_t r1 = MIN(r0 + rblock, ne11);
                     for (int64_t s = s0; s < e0; s += step) {
                         const int64_t e = MIN(s + step, e0);
+                        if (local) {
+                            // gate and up do not go through memory
+                            for (int i = 0; i < 2; i++) {
+                                gemm_range(ops[i], wglu + i * glu_size, glu_cols, s, e, r0, r1, i12, wdata, waux, nbw1, nba1);
+                            }
+                            const int x = glu->src[0] == group.dst[0] ? 0 : 1;
+                            for (int64_t i11 = r0; i11 < r1; i11++) {
+                                const float * y = wglu + (i11 - r0) * glu_cols;
+                                ggml_vec_geglu_f32((int) (e - s), (float *) ((char *) glu->data + i11 * nb1 + i12 * nb2) + s, y + x * glu_size, y + (1 - x) * glu_size);
+                            }
+                            continue;
+                        }
                         for (int i = 0; i < n_ops; i++) {
                             group_range(group, i, s, e, r0, r1, i12, wdata, waux, nbw1, nba1, wlora, nrows1);
                         }
