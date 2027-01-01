@@ -2278,13 +2278,14 @@ void tinygemm_kernel_amx(int M, int N, int KB, const void * RESTRICT _A, const v
 //
 // There is one scale for every 32 values of K on both sides, so the int32 tile has to be scaled and added
 // to the float result after every 32 values, and this costs more than the tile product itself. There are
-// two kernels:
+// three kernels:
 //   * gemm_s8:   Q8_0. 16x16 blocks of C with the float sums in registers. The tiles are scaled a few
 //                steps after they are stored, while the next products are running
 //   * gemm_vnni: Q4_0 with few rows. AVX512-VNNI straight from the packed B
+//   * gemm_wide: Q4_0 with many rows. 256 values of K get a common scale
 //
-// A is packed once per op into aligned panels. gemm_s8 also unpacks B into aligned panels,
-// once per block of K, and uses them for all the rows of A that fit in L2.
+// A is packed once per op into aligned panels. gemm_s8 and gemm_wide also unpack B into aligned panels,
+// once per block of K, and use them for all the rows of A that fit in L2.
 struct alignas(64) gemm_tile_t {
     int8_t  q[TILE_M * TILE_K];
     float   d[TILE_M];
@@ -2294,10 +2295,8 @@ struct alignas(64) gemm_tile_t {
 constexpr int GEMM_KC    = 80;          // blocks of K, an unpacked column panel of B stays close to L1
 constexpr int GEMM_A_MAX = 1024 * 1024; // bytes of A used per pass over B, stays in L2
 
-constexpr int GEMM_VNNI_MAX_M = 32; // more rows are faster in the AMX kernel
-
 inline bool use_gemm(ggml_type type, int M) {
-    return M > 1 && (type == GGML_TYPE_Q8_0 || (type == GGML_TYPE_Q4_0 && M < GEMM_VNNI_MAX_M));
+    return M > 1 && (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0);
 }
 
 inline int gemm_rows_per_pass(int KB) {
@@ -2499,10 +2498,295 @@ inline void gemm_vnni(int M, int KB, int n0, int n1, const gemm_tile_t * A, cons
     }
 }
 
+// gemm_wide: all the blocks in a group of 256 values of K get a common scale, so that AMX can run on full
+// 64-wide tiles and the result goes to float once per group:
+//   * A is quantized to 16 bits per group and split into two int8 halves
+//   * B is requantized from 4 to 8 bits per group and column when it is unpacked
+// The result is an approximation: the scales in a group differ by up to WIDE_SPREAD times, so a weight moves
+// by up to 8 / 127 / 2 * WIDE_SPREAD = 1/4 of its Q4_0 step. Groups with a larger spread in any column keep
+// the exact weights and go to float after every 32 values.
+// For random normal matrices the error is larger than in the kernels with A in Q8_0, NMSE 4e-5 against 3e-5.
+constexpr int WIDE_TK    = 64;                       // values of K in a tile
+constexpr int WIDE_NT    = 4;                        // tiles of K in a group
+constexpr int WIDE_GK    = WIDE_TK * WIDE_NT;
+constexpr int WIDE_KG    = 4;                        // groups per pass, B stays in L1
+constexpr int WIDE_A_MAX = 640 * 1024;               // bytes of A in a block, stays in L2
+constexpr float WIDE_SPREAD = 8.0f;
+constexpr int WIDE_MIN_M = 32;                       // fewer rows do not pay for the unpacking of B
+
+struct alignas(64) wide_A_t {
+    int8_t hi[WIDE_NT][TILE_M * WIDE_TK];
+    int8_t lo[WIDE_NT][TILE_M * WIDE_TK];
+    float  d[TILE_M];
+};
+
+struct alignas(64) wide_B_t {
+    int8_t q[WIDE_NT][TILE_N * WIDE_TK];
+    float  d[TILE_N];
+};
+
+// exact weights of a group, a tile for each block of 32 values. The other half of the tile is zero
+struct alignas(64) wide_split_B_t {
+    int8_t q[WIDE_GK / TILE_K][TILE_N * WIDE_TK];
+    float  d[WIDE_GK / TILE_K][TILE_N];
+};
+
 constexpr int GEMM_MC    = 256;                      // rows and columns of a block of C
 constexpr int GEMM_NC    = 256;
 
+// rows of A in a block for gemm_wide
+inline int wide_rows(int K) {
+    const int ng = std::min(div_up(K, WIDE_GK), WIDE_KG);
+    return std::min<int>(GEMM_MC, std::max<int>(1, WIDE_A_MAX / (ng * sizeof(wide_A_t))) * TILE_M);
+}
+
+inline bool use_wide(ggml_type type, int M) {
+    return type == GGML_TYPE_Q4_0 && M >= WIDE_MIN_M;
+}
+
+// quantize row m of the panel, n <= WIDE_GK is a multiple of TILE_K
+inline void wide_pack_A(wide_A_t * RESTRICT dst, int m, const float * RESTRICT x, int n) {
+    __m512 vmax = _mm512_setzero_ps();
+    for (int i = 0; i < n; i += 16) {
+        vmax = _mm512_max_ps(vmax, _mm512_abs_ps(_mm512_loadu_ps(x + i)));
+    }
+    const float amax = _mm512_reduce_max_ps(vmax);
+    dst->d[m] = amax / 32512.0f;
+    const __m512 vid = _mm512_set1_ps(amax > 0.0f ? 32512.0f / amax : 0.0f);
+
+    for (int i = 0; i < n; i += 16) {
+        const __m512i v  = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(x + i), vid));
+        const __m512i hi = _mm512_srai_epi32(_mm512_add_epi32(v, _mm512_set1_epi32(128)), 8);
+        const int j = m * WIDE_TK + i % WIDE_TK;
+        _mm_store_si128((__m128i *) (dst->hi[i / WIDE_TK] + j), _mm512_cvtepi32_epi8(hi));
+        _mm_store_si128((__m128i *) (dst->lo[i / WIDE_TK] + j), _mm512_cvtepi32_epi8(v));
+    }
+    for (int i = n; i < GGML_PAD(n, WIDE_TK); i += 16) {
+        const int j = m * WIDE_TK + i % WIDE_TK;
+        _mm_store_si128((__m128i *) (dst->hi[i / WIDE_TK] + j), _mm_setzero_si128());
+        _mm_store_si128((__m128i *) (dst->lo[i / WIDE_TK] + j), _mm_setzero_si128());
+    }
+}
+
+inline __m512 wide_load_scales(const char * packed_B, int k) {
+    return _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (packed_B + k * get_tile_size<block_q4_0>() + TILE_N * TILE_K / 2)));
+}
+
+// (nibble - 8) * 16 for 64 values
+inline __m512i wide_unpack_q4(const char * p, bool high) {
+    const __m512i v = _mm512_loadu_si512(p);
+    return _mm512_xor_si512(_mm512_and_si512(high ? v : _mm512_slli_epi16(v, 4), _mm512_set1_epi8((char) 0xF0)), _mm512_set1_epi8((char) 0x80));
+}
+
+// do the scales of a group of one column panel differ too much for a common one
+inline bool wide_needs_split(const char * RESTRICT packed_B, int nk) {
+    __m512 vmax = _mm512_setzero_ps();
+    __m512 vmin = _mm512_set1_ps(INFINITY);
+    for (int k = 0; k < nk; ++k) {
+        const __m512 vd = _mm512_abs_ps(wide_load_scales(packed_B, k));
+        vmax = _mm512_max_ps(vmax, vd);
+        vmin = _mm512_mask_min_ps(vmin, _mm512_cmp_ps_mask(vd, _mm512_setzero_ps(), _CMP_GT_OQ), vmin, vd);
+    }
+    return _mm512_cmp_ps_mask(vmax, _mm512_mul_ps(vmin, _mm512_set1_ps(WIDE_SPREAD)), _CMP_GT_OQ) != 0;
+}
+
+inline void wide_unpack_split_B(wide_split_B_t * RESTRICT dst, const char * RESTRICT packed_B, int nk) {
+    const int TILE_SIZE = get_tile_size<block_q4_0>();
+    for (int k = 0; k < nk; ++k) {
+        int8_t * q = dst->q[k] + (k % 2) * (TILE_N * TILE_K);
+        for (int i = 0; i < 4; ++i) {
+            const char * p = packed_B + k * TILE_SIZE + i * 64;
+            _mm512_store_si512(q + i * 128,      wide_unpack_q4(p, false));
+            _mm512_store_si512(q + i * 128 + 64, wide_unpack_q4(p, true));
+        }
+        memset(dst->q[k] + ((k + 1) % 2) * (TILE_N * TILE_K), 0, TILE_N * TILE_K);
+        _mm512_store_ps(dst->d[k], _mm512_mul_ps(wide_load_scales(packed_B, k), _mm512_set1_ps(1.0f / 16.0f)));
+    }
+}
+
+// one group of one column panel, nk <= WIDE_GK / TILE_K blocks
+inline void wide_unpack_B(wide_B_t * RESTRICT dst, const char * RESTRICT packed_B, int nk) {
+    const int TILE_SIZE = get_tile_size<block_q4_0>();
+
+    __m512 vd[WIDE_GK / TILE_K];
+    __m512 vmax = _mm512_setzero_ps();
+    for (int k = 0; k < nk; ++k) {
+        vd[k] = wide_load_scales(packed_B, k);
+        vmax  = _mm512_max_ps(vmax, _mm512_abs_ps(vd[k]));
+    }
+    // -8 * max becomes -127
+    _mm512_store_ps(dst->d, _mm512_mul_ps(vmax, _mm512_set1_ps(8.0f / 127.0f)));
+    const __mmask16 nonzero = _mm512_cmp_ps_mask(vmax, _mm512_setzero_ps(), _CMP_GT_OQ);
+    // q * 16 * mul / 2^15, mul <= 32512
+    const __m512 vid = _mm512_maskz_div_ps(nonzero, _mm512_set1_ps(127.0f / 8.0f * 2048.0f), vmax);
+
+    for (int k = 0; k < nk; ++k) {
+        int8_t * q = dst->q[k / 2] + (k % 2) * (TILE_N * TILE_K);
+        // an odd multiplier leaves no ties, mulhrs rounds them up and this does not cancel between +q and -q
+        const __m512i mul = _mm512_or_si512(_mm512_cvtps_epi32(_mm512_mul_ps(vd[k], vid)), _mm512_set1_epi32(1));
+        const __m512i m16 = _mm512_mask_blend_epi16(0xAAAAAAAA, mul, _mm512_slli_epi32(mul, 16));
+        const __m512i mlo = _mm512_unpacklo_epi32(m16, m16);
+        const __m512i mhi = _mm512_unpackhi_epi32(m16, m16);
+
+        auto scale = [&](__m512i v) {
+            const __m512i lo = _mm512_srai_epi16(_mm512_unpacklo_epi8(v, v), 8);
+            const __m512i hi = _mm512_srai_epi16(_mm512_unpackhi_epi8(v, v), 8);
+            return _mm512_packs_epi16(_mm512_mulhrs_epi16(lo, mlo), _mm512_mulhrs_epi16(hi, mhi));
+        };
+        for (int i = 0; i < 4; ++i) {
+            const char * p = packed_B + k * TILE_SIZE + i * 64;
+            _mm512_store_si512(q + i * 128,      scale(wide_unpack_q4(p, false)));
+            _mm512_store_si512(q + i * 128 + 64, scale(wide_unpack_q4(p, true)));
+        }
+    }
+    if (nk % 2) {
+        memset(dst->q[nk / 2] + TILE_N * TILE_K, 0, TILE_N * TILE_K);
+    }
+}
+
+// C[m, 32] = (is_acc ? C : 0) + A * B for K values of ng groups
+// split[g]: the group is in S0 and S1 instead of B0 and B1
+inline void wide_kernel(int m, int ng, int K, const wide_A_t * RESTRICT A, const wide_B_t * RESTRICT B0, const wide_B_t * RESTRICT B1,
+        const bool * split, const wide_split_B_t * RESTRICT S0, const wide_split_B_t * RESTRICT S1, float * RESTRICT C, int ldc, bool is_acc) {
+    alignas(64) int32_t t[2][4][TILE_M * TILE_N];
+    alignas(64) float sum[TILE_M][2 * TILE_N];
+    for (int r = 0; r < m; ++r) {
+        for (int i = 0; i < 2 * TILE_N; i += 16) {
+            _mm512_store_ps(sum[r] + i, is_acc ? _mm512_loadu_ps(C + (size_t) r * ldc + i) : _mm512_setzero_ps());
+        }
+    }
+
+    // the scales of the last product, it goes to float while the next one is running
+    const float * dA  = nullptr;
+    const float * dB0 = nullptr;
+    const float * dB1 = nullptr;
+    int cur = 0;
+
+    auto accumulate = [&](int r0, int r1) {
+        const __m512 vd0 = _mm512_load_ps(dB0);
+        const __m512 vd1 = _mm512_load_ps(dB1);
+        const int32_t (* tp)[TILE_M * TILE_N] = t[1 - cur];
+        for (int r = r0; r < std::min(r1, m); ++r) {
+            const __m512 vda = _mm512_set1_ps(dA[r]);
+            auto row = [&](const int32_t * hi, const int32_t * lo, __m512 vd, float * c) {
+                const __m512i v = _mm512_add_epi32(_mm512_slli_epi32(_mm512_load_si512(hi + r * TILE_N), 8),
+                                                   _mm512_load_si512(lo + r * TILE_N));
+                _mm512_store_ps(c, _mm512_fmadd_ps(_mm512_cvtepi32_ps(v), _mm512_mul_ps(vda, vd), _mm512_load_ps(c)));
+            };
+            row(tp[0], tp[1], vd0, sum[r]);
+            row(tp[2], tp[3], vd1, sum[r] + TILE_N);
+        }
+    };
+
+    auto product = [&](int nt, const int8_t (* hi)[TILE_M * WIDE_TK], const int8_t (* lo)[TILE_M * WIDE_TK], const float * d,
+            const int8_t (* q0)[TILE_N * WIDE_TK], const float * d0, const int8_t (* q1)[TILE_N * WIDE_TK], const float * d1) {
+        _tile_zero(TMM4);
+        _tile_zero(TMM5);
+        _tile_zero(TMM6);
+        _tile_zero(TMM7);
+        for (int i = 0; i < nt; ++i) {
+            _tile_loadd(TMM0, q0[i], WIDE_TK);
+            _tile_loadd(TMM1, q1[i], WIDE_TK);
+            _tile_loadd(TMM2, hi[i], WIDE_TK);
+            _tile_loadd(TMM3, lo[i], WIDE_TK);
+            _tile_dpbssd(TMM4, TMM2, TMM0);
+            _tile_dpbssd(TMM5, TMM3, TMM0);
+            _tile_dpbssd(TMM6, TMM2, TMM1);
+            _tile_dpbssd(TMM7, TMM3, TMM1);
+            if (dA) {
+                accumulate(TILE_M * i / nt, TILE_M * (i + 1) / nt);
+            }
+        }
+        _tile_stored(TMM4, t[cur][0], 64);
+        _tile_stored(TMM5, t[cur][1], 64);
+        _tile_stored(TMM6, t[cur][2], 64);
+        _tile_stored(TMM7, t[cur][3], 64);
+        dA  = d;
+        dB0 = d0;
+        dB1 = d1;
+        cur = 1 - cur;
+    };
+
+    for (int g = 0; g < ng; ++g) {
+        const int n = std::min(WIDE_GK, K - g * WIDE_GK);
+        if (!split[g]) {
+            product(div_up(n, WIDE_TK), A[g].hi, A[g].lo, A[g].d, B0[g].q, B0[g].d, B1[g].q, B1[g].d);
+            continue;
+        }
+        for (int k = 0; k < n / TILE_K; ++k) {
+            product(1, A[g].hi + k / 2, A[g].lo + k / 2, A[g].d, S0[g].q + k, S0[g].d[k], S1[g].q + k, S1[g].d[k]);
+        }
+    }
+    accumulate(0, TILE_M);
+
+    for (int r = 0; r < m; ++r) {
+        for (int i = 0; i < 2 * TILE_N; i += 16) {
+            _mm512_storeu_ps(C + (size_t) r * ldc + i, _mm512_load_ps(sum[r] + i));
+        }
+    }
+}
+
+// one block of C: rows [m0, m1) and column panels [n0, n1), n0 and n1 are even
+// C points to the first element of the block
+struct gemm_block_t {
+    int m0, m1;
+    int n0, n1;
+};
+
+// B has n_ops matrices of the same shape, they share the blocks of A in L2
+inline void gemm_wide(const gemm_block_t & bl, int K, const wide_A_t * A, int n_ops, const char * const * B, float * const * C, int ldc) {
+    alignas(64) static thread_local wide_B_t Bu[2][WIDE_KG];
+    alignas(64) static thread_local wide_split_B_t Bs[2][WIDE_KG];
+    const int TILE_SIZE = get_tile_size<block_q4_0>();
+    const int KB = K / TILE_K;
+    const int NG = div_up(K, WIDE_GK);
+    const int BG = WIDE_GK / TILE_K;
+
+    int rows = 0;
+    for (int g0 = 0; g0 < NG; g0 += WIDE_KG) {
+        const int ng = std::min(WIDE_KG, NG - g0);
+        for (int i = 0; i < n_ops; ++i) {
+            for (int n = bl.n0; n < bl.n1; n += 2) {
+                bool split[WIDE_KG];
+                for (int g = 0; g < ng; ++g) {
+                    const int k0 = (g0 + g) * BG;
+                    const int nk = std::min(BG, KB - k0);
+                    const char * b0 = B[i] + PACKED_INDEX(n,       k0, KB, TILE_SIZE);
+                    const char * b1 = B[i] + PACKED_INDEX((n + 1), k0, KB, TILE_SIZE);
+                    split[g] = wide_needs_split(b0, nk) || wide_needs_split(b1, nk);
+                    if (split[g]) {
+                        wide_unpack_split_B(&Bs[0][g], b0, nk);
+                        wide_unpack_split_B(&Bs[1][g], b1, nk);
+                    } else {
+                        wide_unpack_B(&Bu[0][g], b0, nk);
+                        wide_unpack_B(&Bu[1][g], b1, nk);
+                    }
+                }
+                for (int m = bl.m0; m < bl.m1; m += TILE_M) {
+                    const int nr = std::min(TILE_M, bl.m1 - m);
+                    if (nr != rows) {
+                        ggml_backend_amx_tile_config_64(nr);
+                        rows = nr;
+                    }
+                    wide_kernel(nr, ng, K - g0 * WIDE_GK, A + (size_t) (m / TILE_M) * NG + g0, Bu[0], Bu[1], split, Bs[0], Bs[1],
+                        C[i] + (size_t) (m - bl.m0) * ldc + (n - bl.n0) * TILE_N, ldc, g0 > 0);
+                }
+            }
+        }
+    }
+    ggml_backend_amx_reset_tile_config();
+}
+
 } // anonymous namespace
+
+void ggml_backend_amx_tile_config_64(int rows) {
+    alignas(64) static constexpr tile_config_table_t table = make_tile_config_table(16, 64);
+    _tile_loadconfig(&table.tc[rows]);
+}
+
+void ggml_backend_amx_reset_tile_config(void) {
+    ggml_tile_config_init(0);
+}
 
 // get the packed tensor size for quantized weights
 size_t ggml_backend_amx_get_alloc_size(const struct ggml_tensor * tensor) {
@@ -2576,6 +2860,9 @@ size_t ggml_backend_amx_desired_wsize(const struct ggml_tensor * dst, int n_thre
             // packed panels of A, with room to align them
             desired_wsize = n_batch * div_up(M, TILE_M) * (K / blck_size) * sizeof(gemm_tile_t) + alignof(gemm_tile_t);
         }
+        if (use_wide(TYPE, M)) {
+            desired_wsize = n_batch * div_up(M, TILE_M) * div_up(K, WIDE_GK) * sizeof(wide_A_t) + alignof(wide_A_t);
+        }
         if (use_gemm(TYPE, M)) {
             desired_wsize = GGML_PAD(desired_wsize, 64) + gemm_wsize_C(TYPE, M, n_threads);
         }
@@ -2605,6 +2892,7 @@ static void gemm_mul_mat(const ggml_compute_params * params, const ggml_cpu_mul_
     const int MP = div_up(M, TILE_M);
     const int NP = N / TILE_N;
     const int KP = div_up(KB, GEMM_KC);
+    const bool wide = use_wide(TYPE, M);
     const size_t ldx = src1->nb[1] / sizeof(float);
 
     if (params->wsize < ggml_backend_amx_desired_wsize(dst, params->nth)) {
@@ -2612,7 +2900,21 @@ static void gemm_mul_mat(const ggml_compute_params * params, const ggml_cpu_mul_
     }
     gemm_tile_t * A = (gemm_tile_t *) GGML_PAD((uintptr_t) params->wdata, alignof(gemm_tile_t));
 
-    parallel_for_ggml(params, n_batch * MP * KP, [&](int begin, int end) {
+    wide_A_t * Aw = (wide_A_t *) A;
+    const int NG = div_up(K, WIDE_GK);
+
+    parallel_for_ggml(params, wide ? n_batch * M : 0, [&](int begin, int end) {
+        for (int i = begin; i < end; ++i) {
+            const int64_t batch_idx = i / M;
+            const int m = i % M;
+            const float * x = (const float *) ((const char *) src1->data + ggml_batch_offset(src1, batch_idx, ne2)) + m * ldx;
+            for (int g = 0; g < NG; ++g) {
+                wide_pack_A(Aw + (batch_idx * MP + m / TILE_M) * NG + g, m % TILE_M, x + g * WIDE_GK, std::min(WIDE_GK, K - g * WIDE_GK));
+            }
+        }
+    });
+
+    parallel_for_ggml(params, wide ? 0 : n_batch * MP * KP, [&](int begin, int end) {
         for (int i = begin; i < end; ++i) {
             const int k0 = (i % KP) * GEMM_KC;
             const int mp = i / KP % MP;
@@ -2637,6 +2939,7 @@ static void gemm_mul_mat(const ggml_compute_params * params, const ggml_cpu_mul_
     float * Cl = (float *) ((char *) params->wdata + params->wsize) - (params->ith + 1) * size_C;
     Cl = (float *) ((uintptr_t) Cl & ~(uintptr_t) 63);
     float * C[2] = { Cl, Cl + size_C / 2 };
+    const int MC = wide ? wide_rows(K) : GEMM_MC;
 
     for (int i = params->ith; i < n_batch * nchunk; i = ggml_threadpool_chunk_add(params->threadpool, 1)) {
         const int64_t batch_idx = i / nchunk;
@@ -2653,11 +2956,21 @@ static void gemm_mul_mat(const ggml_compute_params * params, const ggml_cpu_mul_
             continue;
         }
 
-        for (int j = 0; j < group.n_ops; ++j) {
-            gemm_vnni(M, KB, n0, n1, A + batch_idx * MP * KB, B[j], C[j], nc);
-            for (int m = 0; m < M; ++m) {
+        for (int m0 = 0; m0 < M; m0 += MC) {
+            const int m1 = std::min(M, m0 + MC);
+            if (wide) {
+                gemm_wide({ m0, m1, n0, n1 }, K, Aw + batch_idx * MP * NG, group.n_ops, B, C, nc);
+            } else {
+                for (int j = 0; j < group.n_ops; ++j) {
+                    gemm_vnni(M, KB, n0, n1, A + batch_idx * MP * KB, B[j], C[j], nc);
+                }
+            }
+            for (int m = m0; m < m1; ++m) {
                 const size_t off = ggml_batch_offset(dst, batch_idx, ne2) + m * dst->nb[1] + n0 * TILE_N * sizeof(float);
-                memcpy((char *) group.dst[j]->data + off, C[j] + (size_t) m * nc, nc * sizeof(float));
+                const size_t loc = (size_t) (m - m0) * nc;
+                for (int j = 0; j < group.n_ops; ++j) {
+                    memcpy((char *) group.dst[j]->data + off, C[j] + loc, nc * sizeof(float));
+                }
             }
         }
     }
