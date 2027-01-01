@@ -4,6 +4,8 @@
 
 #include "simd-mappings.h"
 
+#include <type_traits>
+
 // TODO: add support for sizeless vector types
 #if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE) && !defined(__riscv_v)
 
@@ -194,6 +196,108 @@ static void simd_gemm_at(
         C += N;
     }
 }
+#if defined(__AVX512F__) && defined(__AVX512DQ__) && defined(__AVX512VL__)
+#define SIMD_GEMM_FEW
+// C[RM x RN] = dot products of the rows of A with RN <= 4 rows
+template <int RM, int RN>
+static inline void simd_dot_ukernel(float * GGML_RESTRICT C, const float * GGML_RESTRICT A, const float * const * b, int K, int ldc)
+{
+    __m512 acc[RM][4];
+    for (int i = 0; i < RM; i++) {
+        for (int j = 0; j < 4; j++) {
+            acc[i][j] = _mm512_setzero_ps();
+        }
+    }
+    for (int kk = 0; kk < K; kk += 16) {
+        const __mmask16 mask = K - kk >= 16 ? 0xffff : (1u << (K - kk)) - 1;
+        __m512 av[RM];
+        for (int i = 0; i < RM; i++) {
+            av[i] = _mm512_maskz_loadu_ps(mask, A + i * K + kk);
+        }
+        for (int j = 0; j < RN; j++) {
+            const __m512 bv = _mm512_maskz_loadu_ps(mask, b[j] + kk);
+            for (int i = 0; i < RM; i++) {
+                acc[i][j] = _mm512_fmadd_ps(av[i], bv, acc[i][j]);
+            }
+        }
+    }
+    for (int i = 0; i < RM; i++) {
+        const __m512 s01 = _mm512_add_ps(_mm512_unpacklo_ps(acc[i][0], acc[i][1]), _mm512_unpackhi_ps(acc[i][0], acc[i][1]));
+        const __m512 s23 = _mm512_add_ps(_mm512_unpacklo_ps(acc[i][2], acc[i][3]), _mm512_unpackhi_ps(acc[i][2], acc[i][3]));
+        const __m512 s   = _mm512_add_ps(_mm512_shuffle_ps(s01, s23, 0x44), _mm512_shuffle_ps(s01, s23, 0xee));
+        const __m256 s8  = _mm256_add_ps(_mm512_castps512_ps256(s), _mm512_extractf32x8_ps(s, 1));
+        const __m128 s4  = _mm_add_ps(_mm256_castps256_ps128(s8), _mm256_extractf128_ps(s8, 1));
+        _mm_mask_storeu_ps(C + i * ldc, (1u << RN) - 1, s4);
+    }
+}
+
+// C[RM x N] = A[RM x K] * BT[K x N], 16 <= N <= 32: RM rows of one or two vectors, the second one can be partial
+template <int RM, bool two>
+static inline void simd_gemm_ukernel_n32(float * GGML_RESTRICT C, const float * GGML_RESTRICT A, const float * GGML_RESTRICT BT, int K, int N)
+{
+    const __mmask16 mask = (1u << (N - 16)) - 1;
+    __m512 lo[RM];
+    __m512 hi[RM];
+    for (int i = 0; i < RM; i++) {
+        lo[i] = _mm512_setzero_ps();
+        hi[i] = _mm512_setzero_ps();
+    }
+    for (int kk = 0; kk < K; kk++) {
+        const __m512 b0 = _mm512_loadu_ps(BT + kk * N);
+        const __m512 b1 = two ? _mm512_maskz_loadu_ps(mask, BT + kk * N + 16) : b0;
+        for (int i = 0; i < RM; i++) {
+            const __m512 a = _mm512_set1_ps(A[i * K + kk]);
+            lo[i] = _mm512_fmadd_ps(a, b0, lo[i]);
+            if (two) {
+                hi[i] = _mm512_fmadd_ps(a, b1, hi[i]);
+            }
+        }
+    }
+    for (int i = 0; i < RM; i++) {
+        _mm512_storeu_ps(C + i * N, lo[i]);
+        if (two) {
+            _mm512_mask_storeu_ps(C + i * N + 16, mask, hi[i]);
+        }
+    }
+}
+
+// C[M x N] = A[M x K] * b[N]^T for N <= 32 rows b of K values, BT[K x N] holds them transposed.
+// Less than 16 rows do not fill a vector: dot products over K.
+static void simd_gemm_few(float * GGML_RESTRICT C, const float * GGML_RESTRICT A, const float * GGML_RESTRICT BT, const float * const * b, int M, int K, int N)
+{
+    int ii = 0;
+    const auto rows = [&](auto rm) {
+        constexpr int RM = decltype(rm)::value;
+        for (; ii + RM <= M; ii += RM) {
+            const float * a = A + ii * K;
+            float       * c = C + ii * N;
+            if (N > 16) {
+                simd_gemm_ukernel_n32<RM, true>(c, a, BT, K, N);
+                continue;
+            }
+            if (N == 16) {
+                simd_gemm_ukernel_n32<RM, false>(c, a, BT, K, N);
+                continue;
+            }
+            constexpr int RD = RM < 4 ? RM : 4;
+            for (int i = 0; i < RM; i += RD) {
+                int jj = 0;
+                for (; jj + 4 <= N; jj += 4) {
+                    simd_dot_ukernel<RD, 4>(c + i * N + jj, a + i * K, b + jj, K, N);
+                }
+                switch (N - jj) {
+                    case 3: simd_dot_ukernel<RD, 3>(c + i * N + jj, a + i * K, b + jj, K, N); break;
+                    case 2: simd_dot_ukernel<RD, 2>(c + i * N + jj, a + i * K, b + jj, K, N); break;
+                    case 1: simd_dot_ukernel<RD, 1>(c + i * N + jj, a + i * K, b + jj, K, N); break;
+                    default: break;
+                }
+            }
+        }
+    };
+    rows(std::integral_constant<int, 8>{});
+    rows(std::integral_constant<int, 1>{});
+}
+#endif
 #elif defined(GGML_SIMD) && defined(__riscv_v)
 // RM accumulators + 1 B vector = RM + 1 <= 8  =>  RM <= 7
 // Microkernel: C[RM x vl] += A[RM x K] * B[K x N]

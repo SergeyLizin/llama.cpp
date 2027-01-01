@@ -9594,6 +9594,27 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 }
             }
 
+#ifdef SIMD_GEMM_FEW
+            // a few rows: other kernels, and K is converted in blocks of 8 rows that stay in L1
+            const bool few_rows = split_kv && tile_rows <= 32 && k_type == GGML_TYPE_F16 && v_type == GGML_TYPE_F16;
+            const float * q_rows[32];
+            for (int tq = 0; tq < tile_rows && few_rows; tq++) {
+                q_rows[tq] = (const float *) ((const char *) q->data + row_iq1(tq)*nbq1 + row_iq2(tq)*nbq2 + iq3*nbq3);
+            }
+            // the rows of a head are not next to each other, the hardware does not prefetch them
+            const auto fp16_row = [&](const char * row, size_t nb, float * y, int64_t n) {
+                for (int64_t i = 0; i < 2*n && few_rows; i += CACHE_LINE_SIZE) {
+                    _mm_prefetch(row + 4*nb + i, _MM_HINT_T0);
+                }
+                ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) row, y, n);
+            };
+#else
+            const bool few_rows = false;
+            const auto fp16_row = [&](const char * row, size_t, float * y, int64_t n) {
+                ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) row, y, n);
+            };
+#endif
+
             float Mtile[Q_TILE_SZ];
             float Msub[Q_TILE_SZ];
 
@@ -9649,7 +9670,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 }
 
                 // K rows of the tile in F32
-                for (int tk = 0; tk < kv_tile; tk++) {
+                for (int tk = 0; tk < kv_tile && !few_rows; tk++) {
                     const char * k_data = (const char *)k->data + kv_row(ic + tk)*nbk1 + ik2*nbk2 + ik3*nbk3;
                     if (use_amx) {
                         ggml_amx_bf16_convert_row(Kb + tk*DK, k_data, k_type, DK);
@@ -9680,7 +9701,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                     for (int tk = 0; tk < kv_tile; tk++) {
                         const char * v_data = (const char *)v->data + kv_row(ic + tk)*nbv1 + iv2*nbv2 + iv3*nbv3;
                         if (v_type == GGML_TYPE_F16) {
-                            ggml_cpu_fp16_to_fp32((const ggml_fp16_t *)v_data, V32 + tk*DV, DV);
+                            fp16_row(v_data, nbv1, V32 + tk*DV, DV);
                         } else {
                             memcpy(V32 + tk*DV, v_data, DV*sizeof(float));
                         }
@@ -9694,6 +9715,16 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 
                     if (use_amx) {
                         ggml_amx_bf16_gemm(KQ, tile_rows, Kb, DK, head_Qb(g), kv_tile, DK, tile_rows, false);
+#ifdef SIMD_GEMM_FEW
+                    } else if (few_rows) {
+                        for (int tk = 0; tk < kv_tile; tk += 8) {
+                            const int n = std::min(8, kv_tile - tk);
+                            for (int i = 0; i < n; i++) {
+                                fp16_row((const char *)k->data + kv_row(ic + tk + i)*nbk1 + ik2*nbk2 + ik3*nbk3, nbk1, K_f32 + i*DK, DK);
+                            }
+                            simd_gemm_few(KQ + tk*tile_rows, K_f32, head_Q(g), q_rows, n, DK, tile_rows);
+                        }
+#endif
                     } else {
                         memset(KQ, 0, n_kq*sizeof(float));
                         simd_gemm(KQ, K_f32, head_Q(g), kv_tile, DK, tile_rows);
