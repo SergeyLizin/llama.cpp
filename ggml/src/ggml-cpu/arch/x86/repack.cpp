@@ -7743,6 +7743,120 @@ static void gemm_q4_0_16x4_q8_0_tile_6x16(int64_t                              n
     _mm512_storeu_ps(s + 5 * bs, acc_50);
 }
 
+// Many rows: blocks of K that stay in L1. The weights are unpacked to bytes once for all the rows, the rows are
+// packed once for all the columns.
+// The order of the float operations is the same as in the tiles above, and so is the result.
+constexpr int Q4_0_GEBP_NB   = 16; // blocks of K
+constexpr int Q4_0_GEBP_ROWS = 96;
+constexpr int Q4_0_GEBP_COLS = 384;
+
+struct alignas(64) q4_0_gebp_b {
+    uint8_t q[8][2][64]; // 4 values of K for the 16 columns of each of the two panels
+    float   d[2][16];
+};
+
+struct q4_0_gebp_a {
+    int32_t q[8][6]; // 4 values of K for each of the 6 rows
+    float   d[6];
+    int32_t comp[6];
+};
+
+static inline void gebp_unpack_b(q4_0_gebp_b * GGML_RESTRICT dst, const block_q4_0x16 * GGML_RESTRICT bp, int p) {
+    const __m512i m4 = _mm512_set1_epi32(0x0F0F0F0F);
+    for (int g = 0; g < 4; g++) {
+        const __m512i r = _mm512_loadu_si512((const __m512i *) (bp->qs + 64 * g));
+        _mm512_store_si512(dst->q[g][p],     _mm512_and_si512(r, m4));
+        _mm512_store_si512(dst->q[g + 4][p], _mm512_and_si512(_mm512_srli_epi32(r, 4), m4));
+    }
+    _mm512_store_ps(dst->d[p], mm512_load_f16x16(bp->d));
+}
+
+// s[R, 32] = (is_acc ? s : 0) + a[R, nk blocks] * b
+template <int R>
+static inline void gebp_tile(int nk, const q4_0_gebp_b * GGML_RESTRICT b, const q4_0_gebp_a * GGML_RESTRICT a, float * GGML_RESTRICT s, size_t bs, bool is_acc) {
+#define ROWS(OP) OP(0) OP(1) OP(2) OP(3) OP(4) OP(5)
+#define LOAD_S(r)                                                                       \
+    __m512 acc_##r##0 = _mm512_setzero_ps();                                            \
+    __m512 acc_##r##1 = _mm512_setzero_ps();                                            \
+    if (r < R && is_acc) {                                                              \
+        acc_##r##0 = _mm512_loadu_ps(s + r * bs);                                       \
+        acc_##r##1 = _mm512_loadu_ps(s + r * bs + 16);                                  \
+    }
+#define STORE_S(r)                                                                      \
+    if (r < R) {                                                                        \
+        _mm512_storeu_ps(s + r * bs,      acc_##r##0);                                  \
+        _mm512_storeu_ps(s + r * bs + 16, acc_##r##1);                                  \
+    }
+#define COMP(r)                                                                         \
+    __m512i iacc_##r##0 = r < R ? _mm512_set1_epi32(a[k].comp[r]) : _mm512_setzero_si512(); \
+    __m512i iacc_##r##1 = iacc_##r##0;
+#define DOT(r)                                                                          \
+    if (r < R) {                                                                        \
+        const __m512i av = _mm512_set1_epi32(a[k].q[g][r]);                             \
+        iacc_##r##0 = mul_sum_us8_pairs_acc_int32x16(iacc_##r##0, w0, av);              \
+        iacc_##r##1 = mul_sum_us8_pairs_acc_int32x16(iacc_##r##1, w1, av);              \
+    }
+#define SCALE(r)                                                                        \
+    if (r < R) {                                                                        \
+        const __m512 rs = _mm512_set1_ps(a[k].d[r]);                                    \
+        acc_##r##0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(iacc_##r##0), _mm512_mul_ps(cs0, rs), acc_##r##0); \
+        acc_##r##1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(iacc_##r##1), _mm512_mul_ps(cs1, rs), acc_##r##1); \
+    }
+    ROWS(LOAD_S)
+    for (int k = 0; k < nk; k++) {
+        ROWS(COMP)
+        for (int g = 0; g < 8; g++) {
+            const __m512i w0 = _mm512_load_si512(b[k].q[g][0]);
+            const __m512i w1 = _mm512_load_si512(b[k].q[g][1]);
+            ROWS(DOT)
+        }
+        const __m512 cs0 = _mm512_load_ps(b[k].d[0]);
+        const __m512 cs1 = _mm512_load_ps(b[k].d[1]);
+        ROWS(SCALE)
+    }
+    ROWS(STORE_S)
+#undef ROWS
+#undef LOAD_S
+#undef STORE_S
+#undef COMP
+#undef DOT
+#undef SCALE
+}
+
+// nr <= Q4_0_GEBP_ROWS, nc <= Q4_0_GEBP_COLS is a multiple of 32
+static void gemm_q4_0_16x4_q8_0_gebp(int64_t nb, const block_q4_0x16 * panels, const q4_0_gebp_a * a, float * s, size_t bs, int nr, int nc) {
+    q4_0_gebp_b b[Q4_0_GEBP_NB];
+    // the rows of s are far apart, they are written once
+    alignas(64) static thread_local float sum[Q4_0_GEBP_ROWS * Q4_0_GEBP_COLS];
+
+    for (int64_t k0 = 0; k0 < nb; k0 += Q4_0_GEBP_NB) {
+        const int nk = (int) MIN(nb - k0, (int64_t) Q4_0_GEBP_NB);
+        for (int x = 0; x < nc; x += 32) {
+            const block_q4_0x16 * bp = panels + (size_t) (x / 16) * nb + k0;
+            for (int k = 0; k < nk; k++) {
+                gebp_unpack_b(&b[k], bp + k, 0);
+                gebp_unpack_b(&b[k], bp + nb + k, 1);
+            }
+            for (int y = 0; y < nr; y += 6) {
+                const q4_0_gebp_a * ay = a + (size_t) (y / 6) * nb + k0;
+                float *             sy = sum + (size_t) y * nc + x;
+                switch (MIN(nr - y, 6)) {
+                    case 6: gebp_tile<6>(nk, b, ay, sy, nc, k0 > 0); break;
+                    case 5: gebp_tile<5>(nk, b, ay, sy, nc, k0 > 0); break;
+                    case 4: gebp_tile<4>(nk, b, ay, sy, nc, k0 > 0); break;
+                    case 3: gebp_tile<3>(nk, b, ay, sy, nc, k0 > 0); break;
+                    case 2: gebp_tile<2>(nk, b, ay, sy, nc, k0 > 0); break;
+                    case 1: gebp_tile<1>(nk, b, ay, sy, nc, k0 > 0); break;
+                    default: break;
+                }
+            }
+        }
+    }
+    for (int y = 0; y < nr; y++) {
+        memcpy(s + (size_t) y * bs, sum + (size_t) y * nc, nc * sizeof(float));
+    }
+}
+
 template <int P>
 static void gemm_q4_0_16x4_q8_0_cols(int64_t                nb,
                                      const block_q4_0x16 *  bp0,
@@ -7785,6 +7899,76 @@ static void gemm_q4_0_16x4_q8_0_cols(int64_t                nb,
             break;
         default:
             break;
+    }
+}
+
+// Few rows, the generation of tokens: the weights come from memory. R rows x P panels, as many panels as the registers
+// allow: more loads in flight and the activations are read fewer times.
+template <int R, int P>
+static inline void gemm_q4_0_16x4_q8_0_short(int64_t                              nb,
+                                             const block_q4_0x16 * GGML_RESTRICT  bp,   // panel p at bp + p * nb
+                                             const block_q8_0 * GGML_RESTRICT     a,    // row r at a + r * nb
+                                             const q8_0_vnni_comp * GGML_RESTRICT aux,  // row r at aux + r * nb
+                                             float * GGML_RESTRICT                s,
+                                             size_t                               bs) {
+    const __m512i m4 = _mm512_set1_epi8(0x0F);
+    __m512        acc[R][P];
+    for (int r = 0; r < R; r++) {
+        for (int p = 0; p < P; p++) {
+            acc[r][p] = _mm512_setzero_ps();
+        }
+    }
+    for (int64_t b = 0; b < nb; b++) {
+        __m512i iacc[R][P];
+        for (int r = 0; r < R; r++) {
+            for (int p = 0; p < P; p++) {
+                iacc[r][p] = _mm512_set1_epi32(aux[r * nb + b].comp / 16);
+            }
+        }
+        for (int g = 0; g < 4; g++) {
+            for (int p = 0; p < P; p++) {
+                const uint8_t * w = (const uint8_t *) bp[p * nb + b].qs + 64 * g;
+                _mm_prefetch((const char *) (w + 8 * sizeof(block_q4_0x16)), _MM_HINT_T0);
+                const __m512i v  = _mm512_loadu_si512(w);
+                const __m512i lo = _mm512_and_si512(v, m4);
+                const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), m4);
+                for (int r = 0; r < R; r++) {
+                    const int8_t * q = a[r * nb + b].qs + 4 * g;
+                    iacc[r][p]       = _mm512_dpbusd_epi32(iacc[r][p], lo, mm512_bcast_i8x4(q));
+                    iacc[r][p]       = _mm512_dpbusd_epi32(iacc[r][p], hi, mm512_bcast_i8x4(q + 16));
+                }
+            }
+        }
+        for (int p = 0; p < P; p++) {
+            const __m512 cs = mm512_load_f16x16(bp[p * nb + b].d);
+            for (int r = 0; r < R; r++) {
+                const __m512 d = _mm512_mul_ps(cs, _mm512_set1_ps(aux[r * nb + b].d));
+                acc[r][p]      = _mm512_fmadd_ps(_mm512_cvtepi32_ps(iacc[r][p]), d, acc[r][p]);
+            }
+        }
+    }
+    for (int r = 0; r < R; r++) {
+        for (int p = 0; p < P; p++) {
+            _mm512_storeu_ps(s + r * bs + 16 * p, acc[r][p]);
+        }
+    }
+}
+
+template <int R>
+static void gemm_q4_0_16x4_q8_0_short_rows(int64_t                nb,
+                                           const block_q4_0x16 *  panels,
+                                           const block_q8_0 *     a,
+                                           const q8_0_vnni_comp * aux,
+                                           float *                s,
+                                           size_t                 bs,
+                                           int                    np) {
+    constexpr int P = R <= 3 ? 4 : R <= 7 ? 2 : 1;
+    int           p = 0;
+    for (; p + P <= np; p += P) {
+        gemm_q4_0_16x4_q8_0_short<R, P>(nb, panels + p * nb, a, aux, s + 16 * p, bs);
+    }
+    for (; p < np; p++) {
+        gemm_q4_0_16x4_q8_0_short<R, 1>(nb, panels + p * nb, a, aux, s + 16 * p, bs);
     }
 }
 
@@ -7832,17 +8016,53 @@ void ggml_gemm_q4_0_16x4_q8_0(int                        n,
     const block_q8_0 *     a      = (const block_q8_0 *) vy;
     const q8_0_vnni_comp * aux    = (const q8_0_vnni_comp *) vy_aux;
 
-    // one panel at a time for nr <= 8, two otherwise
+    switch (nr) {
+#define SHORT_CASE(R) case R: gemm_q4_0_16x4_q8_0_short_rows<R>(nb, panels, a, aux, s, bs, nc / 16); return
+        SHORT_CASE(1); SHORT_CASE(2); SHORT_CASE(3); SHORT_CASE(4);
+        SHORT_CASE(5); SHORT_CASE(6); SHORT_CASE(7); SHORT_CASE(8);
+#undef SHORT_CASE
+        default: break;
+    }
+
     int x = 0;
-    if (nr > 8) {
-        for (; x + 32 <= nc; x += 32) {
-            const block_q4_0x16 * bp0 = panels + (size_t) (x / 16) * nb;
-            gemm_q4_0_16x4_q8_0_cols<2>(nb, bp0, bp0 + nb, a, aux, s + x, bs, nr);
-        }
+    for (; x + 32 <= nc; x += 32) {
+        const block_q4_0x16 * bp0 = panels + (size_t) (x / 16) * nb;
+        gemm_q4_0_16x4_q8_0_cols<2>(nb, bp0, bp0 + nb, a, aux, s + x, bs, nr);
     }
     for (; x < nc; x += 16) {
         const block_q4_0x16 * bp0 = panels + (size_t) (x / 16) * nb;
         gemm_q4_0_16x4_q8_0_cols<1>(nb, bp0, bp0, a, aux, s + x, bs, nr);
+    }
+}
+
+size_t ggml_q4_0_gebp_size(int64_t n, int64_t nr) {
+    return (size_t) ((nr + 5) / 6) * (n / QK8_0) * sizeof(q4_0_gebp_a);
+}
+
+void ggml_q4_0_gebp_pack(int64_t n, void * GGML_RESTRICT dst, int64_t row, const void * GGML_RESTRICT q8_row, const void * GGML_RESTRICT aux) {
+    const int64_t          nb = n / QK8_0;
+    const block_q8_0 *     a  = (const block_q8_0 *) q8_row;
+    const q8_0_vnni_comp * c  = (const q8_0_vnni_comp *) aux;
+    q4_0_gebp_a *          d  = (q4_0_gebp_a *) dst + row / 6 * nb;
+    const int              r  = (int) (row % 6);
+    for (int64_t k = 0; k < nb; k++) {
+        int32_t v[8];
+        memcpy(v, a[k].qs, sizeof(v));
+        for (int g = 0; g < 8; g++) {
+            d[k].q[g][r] = v[g];
+        }
+        d[k].d[r]    = c[k].d;
+        d[k].comp[r] = c[k].comp / 16;
+    }
+}
+
+void ggml_gemm_q4_0_16x4_q8_0_gebp(int64_t n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT packed, int nr, int nc) {
+    const int64_t nb = n / QK4_0;
+    for (int y = 0; y < nr; y += Q4_0_GEBP_ROWS) {
+        for (int x = 0; x < nc; x += Q4_0_GEBP_COLS) {
+            gemm_q4_0_16x4_q8_0_gebp(nb, (const block_q4_0x16 *) vx + (size_t) (x / 16) * nb, (const q4_0_gebp_a *) packed + (size_t) (y / 6) * nb,
+                                     s + (size_t) y * bs + x, bs, MIN(nr - y, Q4_0_GEBP_ROWS), MIN(nc - x, Q4_0_GEBP_COLS));
+        }
     }
 }
 #    endif  // __AVX512VNNI__ && __AVX512VL__

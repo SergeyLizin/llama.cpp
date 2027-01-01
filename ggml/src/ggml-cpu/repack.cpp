@@ -5058,13 +5058,26 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
 
     static size_t aux_row_bytes(int64_t k) { return (size_t) (k / QK8_0) * 8; }
 
-    bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
+    // many rows: the activations are packed for ggml_gemm_q4_0_16x4_q8_0_gebp
+    static constexpr int64_t gebp_rows = 96;
+    static bool use_gebp(const ggml_tensor * op) {
+        return TYPE == GGML_TYPE_Q4_0 && NR == 16 && op->ne[1] >= 18 && op->ne[0] % 32 == 0;
+    }
+
+    bool work_size(int n_threads, const struct ggml_tensor * op, size_t & size) override {
+        GGML_UNUSED(n_threads);
         if (op->op != GGML_OP_MUL_MAT) {
             return false;
         }
         const int64_t ne10  = op->src[1]->ne[0];
         const int64_t nrows = ggml_nrows(op->src[1]);
         size                = (size_t) nrows * (ggml_row_size(GGML_TYPE_Q8_0, ne10) + aux_row_bytes(ne10)) + 64;
+#    if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+        if (use_gebp(op)) {
+            // the packed rows, and one row for each thread
+            size = ggml_q4_0_gebp_size(ne10, op->ne[1]) * op->ne[2] + (size_t) n_threads * (ggml_row_size(GGML_TYPE_Q8_0, ne10) + aux_row_bytes(ne10) + 64) + 64;
+        }
+#    endif
         // A * x of up to two LoRA adapters
         size += (size_t) nrows * 2 * GGML_CPU_LORA_MAX_RANK * sizeof(float) + 64;
         return true;
@@ -5240,6 +5253,15 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
     static void gemm_range(const ggml_tensor * op, const ggml_tensor * dst, int64_t s0, int64_t e0, int64_t r0, int64_t r1, int64_t i12, const char * wdata, const char * waux, size_t nbw1, size_t nba1) {
         const ggml_tensor * src0 = op->src[0];
         const int64_t       ne11 = op->src[1]->ne[1];
+#    if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+        if (use_gebp(op)) {
+            const int64_t n = src0->ne[0];
+            ggml_gemm_q4_0_16x4_q8_0_gebp(n, (float *) ((char *) dst->data + r0 * dst->nb[1] + i12 * dst->nb[2]) + s0, dst->nb[1] / sizeof(float),
+                                          (const char *) src0->data + s0 * src0->nb[1], wdata + ggml_q4_0_gebp_size(n, ne11) * i12 + ggml_q4_0_gebp_size(n, r0),
+                                          (int) (r1 - r0), (int) (e0 - s0));
+            return;
+        }
+#    endif
         gemm_vnni<TYPE, NR>((int) src0->ne[0], (float *) ((char *) dst->data + r0 * dst->nb[1] + i12 * dst->nb[2]) + s0, dst->nb[1] / sizeof(float),
                             (const char *) src0->data + s0 * src0->nb[1], wdata + (i12 * ne11 + r0) * nbw1, waux + (i12 * ne11 + r0) * nba1,
                             (int) (r1 - r0), (int) (e0 - s0));
@@ -5278,6 +5300,16 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
         char * wdata = (char *) params->wdata;
         char * waux  = (char *) GGML_PAD((uintptr_t) (wdata + nrows1 * nbw1), 64);
         float * wlora = (float *) GGML_PAD((uintptr_t) (waux + nrows1 * nba1), 64);
+
+        const bool gebp = use_gebp(op);
+#    if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+        const size_t gebp_size = ggml_q4_0_gebp_size(ne10, ne11);
+        const size_t gebp_row  = GGML_PAD(nbw1 + nba1, 64);
+        if (gebp) {
+            waux  = (char *) GGML_PAD((uintptr_t) (wdata + ne12 * gebp_size), 64);
+            wlora = (float *) (waux + nth * gebp_row);
+        }
+#    endif
         GGML_ASSERT((char *) (wlora + nrows1 * 2 * GGML_CPU_LORA_MAX_RANK) <= wdata + params->wsize);
 
         const ggml_from_float_t from_float = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
@@ -5285,6 +5317,15 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
         for (int64_t ir = nrows1 * ith / nth; ir < nrows1 * (ith + 1) / nth; ir++) {
             const int64_t i12 = ir / ne11;
             const int64_t i11 = ir - i12 * ne11;
+#    if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+            if (gebp) {
+                char * row = waux + ith * gebp_row;
+                from_float((const float *) ((const char *) src1->data + i11 * nb11 + i12 * nb12), row, ne10);
+                ggml_q8_0_vnni_comp(row, row + nbw1, ne10);
+                ggml_q4_0_gebp_pack(ne10, wdata + i12 * gebp_size, i11, row, row + nbw1);
+                continue;
+            }
+#    endif
             from_float((const float *) ((const char *) src1->data + i11 * nb11 + i12 * nb12), wdata + ir * nbw1, ne10);
             ggml_q8_0_vnni_comp(wdata + ir * nbw1, waux + ir * nba1, ne10);
         }
@@ -5311,10 +5352,11 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
         // A few rows: a fixed range of panels per thread. Many rows: the threads take smaller ranges from the queue,
         // there a slow thread costs more than the shared counter.
         const bool    queue   = nrows1 >= 32 && nth > 1;
-        const int64_t np      = ne01 / NR;
+        const int64_t ps      = gebp ? 2 * NR : NR; // gebp takes two panels at a time
+        const int64_t np      = ne01 / ps;
         // the weights of a range and a block of rows stay in the L2 cache
-        const int64_t rblock  = queue ? 64 : MAX(ne11, (int64_t) 1);
-        const int64_t nranges = queue ? MIN(MAX(np / 2, (int64_t) 1), MAX((int64_t) nth * 8, ne01 / (glu ? 192 : 384))) : nth;
+        const int64_t rblock  = gebp ? gebp_rows : queue ? 64 : MAX(ne11, (int64_t) 1);
+        const int64_t nranges = queue ? MIN(MAX(ne01 / (2 * NR), (int64_t) 1), MAX((int64_t) nth * 8, ne01 / (glu ? 192 : 384))) : nth;
 
         if (queue && ith == 0) {
             ggml_threadpool_chunk_set(params->threadpool, nth);
@@ -5322,10 +5364,10 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
         ggml_barrier(params->threadpool);
 
         // in steps that keep the results in the L2 cache for the GEGLU
-        const int64_t step = glu && !queue ? MAX((int64_t) 32768 / MAX(ne11, (int64_t) 1) / NR, (int64_t) 2) * NR : ne01;
+        const int64_t step = glu && !queue ? MAX((int64_t) 32768 / MAX(ne11, (int64_t) 1) / ps, (int64_t) 2) * ps : ne01;
         for (int64_t ic = ith; ic < nranges; ic = queue ? ggml_threadpool_chunk_add(params->threadpool, 1) : nranges) {
-            const int64_t s0 = np * ic / nranges * NR;
-            const int64_t e0 = np * (ic + 1) / nranges * NR;
+            const int64_t s0 = np * ic / nranges * ps;
+            const int64_t e0 = np * (ic + 1) / nranges * ps;
             for (int64_t i12 = 0; i12 < ne12; i12++) {
                 for (int64_t r0 = 0; r0 < ne11; r0 += rblock) {
                     const int64_t r1 = MIN(r0 + rblock, ne11);

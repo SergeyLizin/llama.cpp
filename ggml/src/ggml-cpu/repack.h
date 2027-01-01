@@ -281,6 +281,12 @@ void ggml_gemm_q4_0_16x4_q8_0(int                        n,
                               const void * GGML_RESTRICT vy_aux,
                               int                        nr,
                               int                        nc);
+// The same product for many rows, the result is the same too. The rows are packed in groups of 6 for all the columns.
+// The first row of packed is a multiple of 6, nc is a multiple of 32
+size_t ggml_q4_0_gebp_size(int64_t n, int64_t nr);
+void   ggml_q4_0_gebp_pack(int64_t n, void * GGML_RESTRICT dst, int64_t row, const void * GGML_RESTRICT q8_row, const void * GGML_RESTRICT aux);
+void   ggml_gemm_q4_0_16x4_q8_0_gebp(int64_t n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx,
+                                     const void * GGML_RESTRICT packed, int nr, int nc);
 #endif
 #if defined __riscv_zvfh
 void ggml_quantize_mat_q8_0_4x1_generic(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k);

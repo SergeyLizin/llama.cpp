@@ -251,7 +251,7 @@ static void test_buft(ggml_backend_buffer_type_t buft, ggml_type type) {
     }
 
     // two products with the same input and their GEGLU
-    for (int64_t M : { 1, 5, 33, 300 }) {
+    for (int64_t M : { 1, 5, 18, 33, 100, 300, 600 }) {
         const int64_t K = 512;
         const weights w0(type, K, N, [&](int64_t, int64_t) { return 0.1f * normal(rng); });
         const weights w1(type, K, N, [&](int64_t, int64_t) { return 0.1f * normal(rng); });
@@ -259,20 +259,22 @@ static void test_buft(ggml_backend_buffer_type_t buft, ggml_type type) {
         op o = { &w0, x.data(), M };
         o.geglu = true;
         o.w1    = &w1;
-        const auto y = compute(buft, 3, { o });
-        const auto p = compute(buft, 3, { { &w0, x.data(), M }, { &w1, x.data(), M } });
-        if (y.empty() || p.empty()) {
-            continue;
+        for (int n_threads : { 1, 3 }) {
+            const auto y = compute(buft, n_threads, { o });
+            const auto p = compute(buft, n_threads, { { &w0, x.data(), M }, { &w1, x.data(), M } });
+            if (y.empty() || p.empty()) {
+                continue;
+            }
+            double e = 0;
+            for (size_t i = 0; i < y[0].size(); i++) {
+                // the table of GELU is indexed with F16
+                const float a = p[0][i];
+                const float g = a <= -10 ? 0 : a >= 10 ? a : 0.5f * a * (1.0f + std::tanh(0.79788456080286535588f * a * (1.0f + 0.044715f * a * a)));
+                e = std::max(e, std::fabs(y[0][i] - p[1][i] * g) / (1.0 + std::fabs(p[1][i]) * (1.0 + std::fabs(g))));
+            }
+            const double limit = 0.005;
+            check(e <= limit, prefix + " GEGLU, M=" + std::to_string(M) + " threads=" + std::to_string(n_threads), e, limit);
         }
-        double e = 0;
-        for (size_t i = 0; i < y[0].size(); i++) {
-            // the table of GELU is indexed with F16
-            const float a = p[0][i];
-            const float g = a <= -10 ? 0 : a >= 10 ? a : 0.5f * a * (1.0f + std::tanh(0.79788456080286535588f * a * (1.0f + 0.044715f * a * a)));
-            e = std::max(e, std::fabs(y[0][i] - p[1][i] * g) / (1.0 + std::fabs(p[1][i]) * (1.0 + std::fabs(g))));
-        }
-        const double limit = 0.005;
-        check(e <= limit, prefix + " GEGLU, M=" + std::to_string(M), e, limit);
     }
 
     printf("%s: %d checks\n", prefix.c_str(), n_checks - n_checks_start);
