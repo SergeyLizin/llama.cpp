@@ -2274,8 +2274,17 @@ void tinygemm_kernel_amx(int M, int N, int KB, const void * RESTRICT _A, const v
     return;
 }
 
-// GEMM for Q4_0 with few rows: AVX512-VNNI straight from the packed B, with the float sums in registers.
-// A is packed once per op into aligned panels.
+// GEMM for Q4_0 and Q8_0
+//
+// There is one scale for every 32 values of K on both sides, so the int32 tile has to be scaled and added
+// to the float result after every 32 values, and this costs more than the tile product itself. There are
+// two kernels:
+//   * gemm_s8:   Q8_0. 16x16 blocks of C with the float sums in registers. The tiles are scaled a few
+//                steps after they are stored, while the next products are running
+//   * gemm_vnni: Q4_0 with few rows. AVX512-VNNI straight from the packed B
+//
+// A is packed once per op into aligned panels. gemm_s8 also unpacks B into aligned panels,
+// once per block of K, and uses them for all the rows of A that fit in L2.
 struct alignas(64) gemm_tile_t {
     int8_t  q[TILE_M * TILE_K];
     float   d[TILE_M];
@@ -2283,10 +2292,17 @@ struct alignas(64) gemm_tile_t {
 };
 
 constexpr int GEMM_KC    = 80;          // blocks of K, an unpacked column panel of B stays close to L1
+constexpr int GEMM_A_MAX = 1024 * 1024; // bytes of A used per pass over B, stays in L2
+
 constexpr int GEMM_VNNI_MAX_M = 32; // more rows are faster in the AMX kernel
 
 inline bool use_gemm(ggml_type type, int M) {
-    return M > 1 && type == GGML_TYPE_Q4_0 && M < GEMM_VNNI_MAX_M;
+    return M > 1 && (type == GGML_TYPE_Q8_0 || (type == GGML_TYPE_Q4_0 && M < GEMM_VNNI_MAX_M));
+}
+
+inline int gemm_rows_per_pass(int KB) {
+    const int kc = std::min(KB, GEMM_KC);
+    return std::max<int>(1, GEMM_A_MAX / (kc * sizeof(gemm_tile_t))) * TILE_M;
 }
 
 // quantize and pack rows [0, nr) and blocks [k0, k0 + kc) of x, a panel has up to TILE_M rows
@@ -2304,6 +2320,105 @@ inline void gemm_pack_A(gemm_tile_t * RESTRICT panel, const float * RESTRICT x, 
                 const __m128i s4  = _mm_hadd_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
                 const __m128i s2  = _mm_hadd_epi32(s4, s4);
                 panel[k + i].comp[m] = -(_mm_cvtsi128_si32(s2) + _mm_extract_epi32(s2, 1));
+            }
+        }
+    }
+}
+
+inline void gemm_unpack_B(gemm_tile_t * RESTRICT dst, const char * RESTRICT packed_B, int kc) {
+    const int TILE_SIZE = get_tile_size<block_q8_0>();
+    constexpr int SCALES = TILE_N * TILE_K;
+    for (int k = 0; k < kc; ++k, packed_B += TILE_SIZE) {
+        memcpy(dst[k].q, packed_B, SCALES);
+        _mm512_store_ps(dst[k].d, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (packed_B + SCALES))));
+    }
+}
+
+// C[NR, 16] = (is_acc ? C : 0) + A[NR, kc * 32] * B[16, kc * 32]
+template <int NR>
+void gemm_kernel_s8(int kc, const gemm_tile_t * RESTRICT A, const gemm_tile_t * RESTRICT B, float * RESTRICT C, int ldc, bool is_acc) {
+    constexpr int LAG  = 2;
+    constexpr int RING = 4;
+    alignas(64) int32_t tile[RING][TILE_M * TILE_N];
+
+    __m512 vc[NR];
+    Unroll<NR>{}([&](auto m) {
+        vc[m] = is_acc ? _mm512_loadu_ps(C + m * ldc) : _mm512_setzero_ps();
+    });
+
+    auto product = [&](int k) {
+        if (k & 1) {
+            _tile_loadd(TMM3, A[k].q, TILE_K);
+            _tile_loadd(TMM1, B[k].q, TILE_N * VNNI_BLK);
+            _tile_zero(TMM5);
+            _tile_dpbssd(TMM5, TMM3, TMM1);
+            _tile_stored(TMM5, tile[k % RING], TILE_N * sizeof(int32_t));
+        } else {
+            _tile_loadd(TMM2, A[k].q, TILE_K);
+            _tile_loadd(TMM0, B[k].q, TILE_N * VNNI_BLK);
+            _tile_zero(TMM4);
+            _tile_dpbssd(TMM4, TMM2, TMM0);
+            _tile_stored(TMM4, tile[k % RING], TILE_N * sizeof(int32_t));
+        }
+    };
+
+    auto accumulate = [&](int k) {
+        const int32_t * t = tile[k % RING];
+        const __m512 vd0 = _mm512_load_ps(B[k].d);
+        Unroll<NR>{}([&](auto m) {
+            const __m512 vsum = _mm512_cvtepi32_ps(_mm512_load_si512(t + m * TILE_N));
+            vc[m] = _mm512_fmadd_ps(vsum, _mm512_mul_ps(vd0, _mm512_set1_ps(A[k].d[m])), vc[m]);
+        });
+    };
+
+    // one call of each, so that they are inlined and vc stays in registers
+    for (int k = 0; k < kc + LAG; ++k) {
+        if (k < kc) {
+            product(k);
+        }
+        if (k >= LAG) {
+            accumulate(k - LAG);
+        }
+    }
+
+    Unroll<NR>{}([&](auto m) {
+        _mm512_storeu_ps(C + m * ldc, vc[m]);
+    });
+}
+
+inline void gemm_kernel_s8(int nr, int kc, const gemm_tile_t * A, const gemm_tile_t * B, float * C, int ldc, bool is_acc) {
+    ggml_tile_config_init(nr);
+    switch (nr) {
+#define GEMM_CASE(NR) case NR: gemm_kernel_s8<NR>(kc, A, B, C, ldc, is_acc); break
+        GEMM_CASE( 1); GEMM_CASE( 2); GEMM_CASE( 3); GEMM_CASE( 4);
+        GEMM_CASE( 5); GEMM_CASE( 6); GEMM_CASE( 7); GEMM_CASE( 8);
+        GEMM_CASE( 9); GEMM_CASE(10); GEMM_CASE(11); GEMM_CASE(12);
+        GEMM_CASE(13); GEMM_CASE(14); GEMM_CASE(15); GEMM_CASE(16);
+#undef GEMM_CASE
+        default: GGML_ABORT("unexpected number of rows");
+    }
+}
+
+// the column panels [n0, n1) of C
+inline void gemm_s8(int M, int KB, int n0, int n1, const gemm_tile_t * A, const char * B, float * C, int ldc) {
+    alignas(64) static thread_local gemm_tile_t Bu[GEMM_KC];
+    const int TILE_SIZE = get_tile_size<block_q8_0>();
+    const int MC = gemm_rows_per_pass(KB);
+
+    for (int m0 = 0; m0 < M; m0 += MC) {
+        const int m1 = std::min(M, m0 + MC);
+        for (int k0 = 0; k0 < KB; k0 += GEMM_KC) {
+            const int kc = std::min(GEMM_KC, KB - k0);
+            for (int n = n0; n < n1; ++n) {
+                gemm_unpack_B(Bu, B + PACKED_INDEX(n, k0, KB, TILE_SIZE), kc);
+                for (int m = m0; m < m1; m += TILE_M) {
+                    // rows of C are far apart, get the next ones while this block is computed
+                    for (int r = m + TILE_M; r < std::min(m1, m + 2 * TILE_M); ++r) {
+                        _mm_prefetch((const char *) (C + (size_t) r * ldc + n * TILE_N), _MM_HINT_ET0);
+                    }
+                    gemm_kernel_s8(std::min(TILE_M, M - m), kc, A + (size_t) (m / TILE_M) * KB + k0, Bu,
+                        C + (size_t) m * ldc + n * TILE_N, ldc, k0 > 0);
+                }
             }
         }
     }
@@ -2469,7 +2584,7 @@ size_t ggml_backend_amx_desired_wsize(const struct ggml_tensor * dst, int n_thre
     return desired_wsize;
 }
 
-// Q4_0 with a few rows, see use_gemm
+// Q4_0 and Q8_0 with more than one row, see use_gemm
 // the ops of the group have the same src[1] and src[0] of the same shape, there can be two of them for Q4_0
 static void gemm_mul_mat(const ggml_compute_params * params, const ggml_cpu_mul_mat_group & group) {
     const struct ggml_tensor * dst  = group.ops[0];
@@ -2481,6 +2596,7 @@ static void gemm_mul_mat(const ggml_compute_params * params, const ggml_cpu_mul_
     const int M   = dst->ne[1];
     const int N   = dst->ne[0];
     const int K   = src0->ne[0];
+    const int ldc = dst->nb[1] / dst->nb[0];
 
     const int64_t ne2 = dst->ne[2];
     const int64_t n_batch = ne2 * dst->ne[3];
@@ -2532,6 +2648,11 @@ static void gemm_mul_mat(const ggml_compute_params * params, const ggml_cpu_mul_
         for (int j = 0; j < group.n_ops; ++j) {
             B[j] = (const char *) group.ops[j]->src[0]->data;
         }
+        if (TYPE == GGML_TYPE_Q8_0) {
+            gemm_s8(M, KB, n0, n1, A + batch_idx * MP * KB, B[0], (float *) ((char *) dst->data + ggml_batch_offset(dst, batch_idx, ne2)), ldc);
+            continue;
+        }
+
         for (int j = 0; j < group.n_ops; ++j) {
             gemm_vnni(M, KB, n0, n1, A + batch_idx * MP * KB, B[j], C[j], nc);
             for (int m = 0; m < M; ++m) {
