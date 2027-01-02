@@ -21,3 +21,5 @@ LLAMA_ALLOW_POS_GAPS=1 ./build/bin/llama-cacheblend gemma-4-E4B-it-qat-UD-Q4_K_X
 ```
 
 Env: `CB_THREADS` (default 4), `CB_ONLY=",none,cb15,"` to run a subset, `CB_NOSHIFT=1` to compute documents at their final positions (no RoPE shift).
+
+Result on Gemma 4 E4B (gemma-4-E4B-it-qat-UD-Q4_K_XL), 25 RAG requests with 2-13 documents (~4000 tokens), 4 threads Xeon Sapphire Rapids: `ttft_no_select` 1.58 s for `none`, 6.2 s for `cb15` (oracle selection, not counted), full prefill 33.2 s. KL to the full prompt 0.139 (`none`), 0.094 (`cb15`).
