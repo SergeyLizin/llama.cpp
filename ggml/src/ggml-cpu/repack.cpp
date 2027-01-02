@@ -5325,10 +5325,11 @@ template <ggml_type TYPE, int NR> class tensor_traits_vnni : public tensor_trait
             const int64_t i11 = ir - i12 * ne11;
 #    if defined(__AVX512VNNI__) && defined(__AVX512VL__)
             if (gebp) {
-                char * row = waux + ith * gebp_row;
+                char * aux = waux + ith * gebp_row; // first, it has a larger alignment than the blocks of the row
+                char * row = aux + nba1;
                 from_float((const float *) ((const char *) src1->data + i11 * nb11 + i12 * nb12), row, ne10);
-                ggml_q8_0_vnni_comp(row, row + nbw1, ne10);
-                ggml_q4_0_gebp_pack(ne10, wdata + i12 * gebp_size, i11, row, row + nbw1);
+                ggml_q8_0_vnni_comp(row, aux, ne10);
+                ggml_q4_0_gebp_pack(ne10, wdata + i12 * gebp_size, i11, row, aux);
                 continue;
             }
 #    endif
