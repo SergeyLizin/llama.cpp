@@ -1567,9 +1567,8 @@ struct tinygemm_kernel_vnni<block_q8_0, block_q8_0, float, BLOCK_M, BLOCK_N, BLO
         auto compute = [&](auto col, auto i) {
             // load a and add offset 128
             if constexpr (col == 0) {
-                const int32_t * a_ptr = reinterpret_cast<const int32_t *>(A[0 * KB + i].qs);
                 for (int k = 0; k < 8; ++k) {
-                    va[k] = _mm512_set1_epi32(a_ptr[k]);
+                    va[k] = _mm512_set1_epi32(load_i32(A[0 * KB + i].qs + 4 * k));
                     va[k] = _mm512_add_epi8(va[k], off);
                 }
                 vd1 = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(A[0 * KB + i].d));
@@ -2449,11 +2448,15 @@ inline void gemm_s8(int M, int KB, int n0, int n1, const gemm_tile_t * A, const 
 }
 
 // C[NR, NC * 16] = A[NR, KB * 32] * B[NC * 16, KB * 32], sum(q * a) = sum((q + 8) * a) - 8 * sum(a)
+// next: another NC panels follow B
 template <int NR, int NC>
-void gemm_kernel_vnni(int KB, const gemm_tile_t * RESTRICT A, int m0, const char * RESTRICT B, float * RESTRICT C, int ldc) {
+void gemm_kernel_vnni(int KB, const gemm_tile_t * RESTRICT A, int m0, const char * RESTRICT B, bool next, float * RESTRICT C, int ldc) {
     static_assert(NR * NC <= 14, "vc, vi and 3 temporaries have to fit in 32 registers");
     const int TILE_SIZE = get_tile_size<block_q4_0>();
     constexpr int SCALES = TILE_N * TILE_K / 2;
+
+    // prefetch 8 blocks ahead, at the end of the panels the start of the next ones
+    const ptrdiff_t ahead_end = next && KB >= 8 ? (ptrdiff_t) ((NC - 1) * KB + 8) * TILE_SIZE : 0;
 
     __m512 vc[NR * NC];
     Unroll<NR * NC>{}([&](auto i) { vc[i] = _mm512_setzero_ps(); });
@@ -2462,6 +2465,7 @@ void gemm_kernel_vnni(int KB, const gemm_tile_t * RESTRICT A, int m0, const char
     for (int k = 0; k < KB; ++k) {
         const int8_t * a = A[k].q + m0 * TILE_K;
         const char   * b = B + k * TILE_SIZE;
+        const ptrdiff_t ahead = k + 8 < KB ? 8 * TILE_SIZE : ahead_end;
 
         __m512i vi[NR * NC];
         Unroll<NR * NC>{}([&](auto i) { vi[i] = _mm512_set1_epi32(A[k].comp[m0 + i / NC]); });
@@ -2469,7 +2473,7 @@ void gemm_kernel_vnni(int KB, const gemm_tile_t * RESTRICT A, int m0, const char
         Unroll<4>{}([&](auto j) {
             Unroll<NC>{}([&](auto c) {
                 const char * p = b + c * KB * TILE_SIZE + j * 64;
-                _mm_prefetch(p + 8 * TILE_SIZE, _MM_HINT_T0);
+                _mm_prefetch(p + ahead, _MM_HINT_T0);
                 const __m512i v  = _mm512_loadu_si512(p);
                 const __m512i lo = _mm512_and_si512(v, mask);
                 const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), mask);
@@ -2508,9 +2512,10 @@ inline void gemm_vnni(int M, int KB, int n0, int n1, const gemm_tile_t * A, cons
             nc = nr <= 3 && n1 - n >= 4 ? 4 : nr <= 7 ? 2 : 1;
             const gemm_tile_t * a = A + (size_t) (m / TILE_M) * KB;
             const char * b = B + PACKED_INDEX(n, 0, KB, TILE_SIZE);
+            const bool next = n + 2 * nc <= n1;
             float * c = C + (size_t) m * ldc + (n - n0) * TILE_N;
             switch (nr * 8 + nc) {
-#define GEMM_CASE(NR, NC) case NR * 8 + NC: gemm_kernel_vnni<NR, NC>(KB, a, m % TILE_M, b, c, ldc); break
+#define GEMM_CASE(NR, NC) case NR * 8 + NC: gemm_kernel_vnni<NR, NC>(KB, a, m % TILE_M, b, next, c, ldc); break
                 GEMM_CASE( 1, 4); GEMM_CASE( 2, 4); GEMM_CASE( 3, 4);
                 GEMM_CASE( 1, 2); GEMM_CASE( 2, 2); GEMM_CASE( 3, 2); GEMM_CASE( 4, 2);
                 GEMM_CASE( 5, 2); GEMM_CASE( 6, 2); GEMM_CASE( 7, 2); GEMM_CASE( 8, 1);
