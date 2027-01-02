@@ -536,7 +536,11 @@ bool llama_batch_allocr::init(
 
             const llama_pos p0 = mem ? mem->seq_pos_max(s) : -1;
 
-            static const bool allow_gaps = getenv("LLAMA_ALLOW_POS_GAPS") != nullptr;
+            // experiment only (tools/cacheblend): allow writing tokens in the middle of a sequence
+            static const bool allow_gaps = [] {
+                const char * value = std::getenv("LLAMA_ALLOW_POS_GAPS");
+                return value && std::strcmp(value, "1") == 0;
+            }();
             if (p0 >= 0 && !allow_gaps) {
                 bool ok = true;
 
