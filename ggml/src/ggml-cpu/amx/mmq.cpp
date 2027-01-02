@@ -1370,19 +1370,27 @@ void convert_B_packed_format(void * RESTRICT packed_B, const TB * RESTRICT B, in
     });
 }
 
+// block_q8_0 has 34 bytes: qs and the data after the blocks are not aligned for int32_t
+inline int32_t load_i32(const void * p) {
+    int32_t x;
+    memcpy(&x, p, sizeof(x));
+    return x;
+}
+
 // 8 * sum(a) of each block of a row, after the KB blocks of the row
 inline size_t vnni_comp_size(ggml_type type, int M, int KB) {
     return type == GGML_TYPE_Q4_0 && M == 1 ? KB * sizeof(int32_t) : 0;
 }
 
 inline void vnni_comp_A(block_q8_0 * A, int KB) {
-    int32_t * comp = reinterpret_cast<int32_t *>(A + KB);
+    char * comp = reinterpret_cast<char *>(A + KB);
     for (int i = 0; i < KB; ++i) {
-        int sum = 0;
+        int32_t sum = 0;
         for (int k = 0; k < QK8_0; ++k) {
             sum += A[i].qs[k];
         }
-        comp[i] = 8 * sum;
+        sum *= 8;
+        memcpy(comp + i * sizeof(sum), &sum, sizeof(sum));
     }
 }
 
@@ -1412,7 +1420,7 @@ struct tinygemm_kernel_vnni<block_q8_0, block_q4_0, float, BLOCK_M, BLOCK_N, BLO
         //
         __m512i vcomp;
 
-        const int32_t * comp = reinterpret_cast<const int32_t *>(A + KB);
+        const char * comp = reinterpret_cast<const char *>(A + KB);
         const __m512i lowMask = _mm512_set1_epi8(0xF);
 
         auto loadc = [&](auto col) {
@@ -1423,10 +1431,9 @@ struct tinygemm_kernel_vnni<block_q8_0, block_q4_0, float, BLOCK_M, BLOCK_N, BLO
         auto compute = [&](auto col, auto i) {
             // load a and its compensation
             if constexpr (col == 0) {
-                const int32_t * a_ptr = reinterpret_cast<const int32_t *>(A[0 * KB + i].qs);
-                vcomp = _mm512_set1_epi32(comp[i]);
+                vcomp = _mm512_set1_epi32(load_i32(comp + i * sizeof(int32_t)));
                 for (int k = 0; k < 8; ++k) {
-                    va[k] = _mm512_set1_epi32(a_ptr[k]);
+                    va[k] = _mm512_set1_epi32(load_i32(A[0 * KB + i].qs + 4 * k));
                 }
                 vd1 = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(A[0 * KB + i].d));
             }
@@ -1435,7 +1442,9 @@ struct tinygemm_kernel_vnni<block_q8_0, block_q4_0, float, BLOCK_M, BLOCK_N, BLO
             __m512i vsum = _mm512_setzero_si512();
             const char * b_ptr = B + PACKED_INDEX(col, i, KB, TILE_SIZE);
             for (int k = 0; k < 8; k += 2) {
-                _mm_prefetch(b_ptr + k * 32 + 8 * TILE_SIZE, _MM_HINT_T0); // the weights come from memory
+                if (i + 8 < KB) {
+                    _mm_prefetch(b_ptr + k * 32 + 8 * TILE_SIZE, _MM_HINT_T0); // the weights come from memory
+                }
                 __m512i bytes = _mm512_loadu_si512((const __m512i *)(b_ptr + k * 32));
                 __m512i vb0 = _mm512_and_si512(bytes, lowMask);
                 vsum = _mm512_dpbusd_epi32(vsum, vb0, va[k + 0]);
@@ -3130,7 +3139,7 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
             GGML_DISPATCH_QTYPES(TYPE, [&] {
                 const int KB = K / blck_size;
                 const int TILE_SIZE = get_tile_size<type>();
-                const int row_size_A = KB * sizeof(vec_dot_type) + vnni_comp_size(TYPE, M, KB);
+                const size_t row_size_A = KB * sizeof(vec_dot_type) + vnni_comp_size(TYPE, M, KB);
                 for (int i = begin; i < end; ++i) {
                     int batch_idx = i / NB;
                     int nb = i % NB;
@@ -3168,7 +3177,7 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
         GGML_DISPATCH_QTYPES(TYPE, [&] {
             const int KB = K / blck_size;
             const int TILE_SIZE = get_tile_size<type>();
-            const int row_size_A = KB * sizeof(vec_dot_type);
+            const size_t row_size_A = KB * sizeof(vec_dot_type);
 
             for (int i = begin; i < end; ++i) {
                 int batch_idx = i / (MB * NB);
