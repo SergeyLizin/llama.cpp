@@ -10,6 +10,7 @@
 
 #include <cassert>
 #include <cstring>
+#include <cstdlib>
 #include <algorithm>
 #include <sstream>
 
@@ -535,7 +536,8 @@ bool llama_batch_allocr::init(
 
             const llama_pos p0 = mem ? mem->seq_pos_max(s) : -1;
 
-            if (p0 >= 0) {
+            static const bool allow_gaps = getenv("LLAMA_ALLOW_POS_GAPS") != nullptr;
+            if (p0 >= 0 && !allow_gaps) {
                 bool ok = true;
 
                 if (seq_pos_min(s) != p0 + 1) {
@@ -554,7 +556,7 @@ bool llama_batch_allocr::init(
                 }
             }
 
-            if (seq_pos_max(s) - seq_pos_min(s) + 1 > (int) seq_pos[s].size()) {
+            if (!allow_gaps && seq_pos_max(s) - seq_pos_min(s) + 1 > (int) seq_pos[s].size()) {
                 LLAMA_LOG_ERROR("%s: sequence %d positions are not continuous\n", __func__, s);
                 return false;
             }
