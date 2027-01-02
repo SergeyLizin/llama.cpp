@@ -7914,7 +7914,7 @@ static inline void gemm_q4_0_16x4_q8_0_short(int64_t                            
                                              size_t                               bs) {
     const __m512i m4 = _mm512_set1_epi8(0x0F);
     // prefetch 8 blocks ahead, at the end of the panels the start of the next ones
-    const int64_t ahead_end = next && nb >= 8 ? ((P - 1) * nb + 8) * (int64_t) sizeof(block_q4_0x16) : 0;
+    const int64_t ahead_end = next && nb >= 8 ? (P - 1) * nb + 8 : 0;
     __m512        acc[R][P];
     for (int r = 0; r < R; r++) {
         for (int p = 0; p < P; p++) {
@@ -7922,7 +7922,7 @@ static inline void gemm_q4_0_16x4_q8_0_short(int64_t                            
         }
     }
     for (int64_t b = 0; b < nb; b++) {
-        const int64_t ahead = b + 8 < nb ? 8 * (int64_t) sizeof(block_q4_0x16) : ahead_end;
+        const int64_t ahead = b + 8 < nb ? 8 : ahead_end;
         __m512i iacc[R][P];
         for (int r = 0; r < R; r++) {
             for (int p = 0; p < P; p++) {
@@ -7932,7 +7932,7 @@ static inline void gemm_q4_0_16x4_q8_0_short(int64_t                            
         for (int g = 0; g < 4; g++) {
             for (int p = 0; p < P; p++) {
                 const uint8_t * w = (const uint8_t *) bp[p * nb + b].qs + 64 * g;
-                _mm_prefetch((const char *) (w + ahead), _MM_HINT_T0);
+                _mm_prefetch((const char *) (bp[p * nb + b + ahead].qs + 64 * g), _MM_HINT_T0);
                 const __m512i v  = _mm512_loadu_si512(w);
                 const __m512i lo = _mm512_and_si512(v, m4);
                 const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(v, 4), m4);
